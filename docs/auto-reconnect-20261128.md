@@ -41,3 +41,22 @@ Install on a server: `install -m755 scripts/server/ght-tab-resume ~/.local/bin/`
 - JVM: `AutoReconnectTest` (7) — classification, schedule, bar text.
 - Emulator (API 34, 320×640, CI size): `AutoReconnectUiTest` (8) — background tab reconnects with its identity while another is on screen; system-killed tab reconnects; failed tries count and keep the interval; clean exit, sign-in failure and closed tab do not reconnect; the setting cancels and resumes; airplane mode → waiting → reconnect when the network returns; airplane mode on, then off (a new default network) restarts SSH tabs but not local shells; the bar's countdown, Stop and Reconnect now.
 - gh-cloud-01, throwaway tabs: a Claude conversation and a Codex thread each recorded, their tmux session killed, the tab reopened with Pocket Shell's exact command → the same conversation id resumed; a second window does not resume; a conversation the user exited is not resumed.
+
+## Deployment (2026-11-28)
+
+- PR #23 merged as `2ad854c`; PR CI 46174703134: 86 instrumented tests passed. Tag `v0.7.3`; signed release run 46177811045 passed (upgrade from the live 0.7.2 APK, signed runtime smoke on a real Linux tab).
+- APK sha256 `583f1f01c60138c2ca2be0be82892f73df2923cfa6f9344a85ef6e25506decb6`, signer `CE:EE:0B:98…DC:14:20`, versionCode 37. Live at `https://dl.ght.network/apps/pocketshell/0.7.3-583f1f01c601/pocketshell-0.7.3.apk` (exact-path exception in gh-cloud-01 `/etc/caddy/Caddyfile`), `pocketshell-latest.json` and the GitHub release (Latest) updated; `scripts/verify-deploy.sh v0.7.3` reports the live download matches the release.
+- `ght-tab-resume` installed on gh-cloud-01: `~/.local/bin/ght-tab-resume`, `ght-tab-resume.service` (user, enabled), the `~/.bashrc` block; pre-change copy `~/.bashrc.before-tab-resume-20261128`.
+
+## Extended QA over real SSH (agent-prod emulator, after deploy)
+
+`AutoReconnectRealSshTest` (opt-in; skips without `-e sshPort -e sshUser -e sshKey -e sshPidFile`, `-e sshBadKey` for the sign-in case) runs a real Alpine guest against a throwaway unprivileged sshd on the host (`127.0.0.1:2299`, reached as `10.0.2.2`, its own host key, AuthorizedKeysFile, `AcceptEnv GHT_TAB_ID`, `SetEnv TMUX_TMPDIR`).
+
+| Case | Result |
+|---|---|
+| Server-side drop | Tab ended 51 ms after the drop, back by itself 3.07 s later, same tab id; same tmux session (`#S` and `session_created` unchanged, state variable kept) |
+| Restore after the service is destroyed | Restored tab ran ssh and reattached the original tmux session |
+| Sign-in failure (key the server rejects) | "Sign-in failed · not retrying automatically"; one connection in the sshd log over 60 s |
+| ci.yml class list | Passed (the two SFTP-fixture classes need `scripts/test-sftp-server.py` running, as in CI) |
+
+On OpenSSH 10.2, killing the listener's direct children only kills the `sshd-session [priv]` monitor; the user process keeps the socket. Dropping a connection needs both levels: `kill -9 $(pgrep -P $P) $(pgrep -P $(pgrep -P $P))` with `P` = the test sshd's pid.
