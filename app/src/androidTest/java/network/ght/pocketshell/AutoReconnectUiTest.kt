@@ -39,6 +39,9 @@ class AutoReconnectUiTest {
         // The network tests turn Wi-Fi and airplane mode back on as they finish; start every test online.
         val deadline = SystemClock.elapsedRealtime() + 30_000
         while (!AutoReconnect.networkAvailable(ctx) && SystemClock.elapsedRealtime() < deadline) Thread.sleep(200)
+        // A network that just came back is a default-network switch, which restarts open SSH tabs
+        // once it settles. Let that finish before this test opens its own tabs.
+        Thread.sleep(AutoReconnect.NETWORK_SETTLE_MS + 1_500)
     }
 
     @After fun tearDown() {
