@@ -7,7 +7,9 @@ import android.net.NetworkCapabilities
 /**
  * SSH tabs reconnect on their own after a dropped connection: a few seconds after the drop, then
  * every [RETRY_INTERVAL_MS] until the connection is back, at once when Android reports a usable
- * network again, and at once when the user returns to the app. A tab keeps its identity
+ * network again, and at once when the user returns to the app. When the default network changes
+ * (Wi-Fi to cellular), open SSH tabs reconnect at once too, because their connections are on a dead
+ * route that ssh would take 90 s to notice. A tab keeps its identity
  * (GHT_TAB_ID) across reconnects, so each attempt reattaches the same tmux session on the server.
  *
  * Only a lost connection is retried. ssh exits 255 for transport failures. Android also kills an

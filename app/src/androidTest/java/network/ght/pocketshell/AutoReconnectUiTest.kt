@@ -192,6 +192,31 @@ class AutoReconnectUiTest {
         waitForReconnect(tab, 30_000)
     }
 
+    @Test fun networkSwitchReconnectsOpenSshTabsButNotLocalShells() {
+        val manager = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        val before = manager.activeNetwork
+        assumeTrue("Needs a network to start with", before != null)
+        inst.runOnMainSync { service.reconnectTiming = AutoReconnect.Timing(networkSettleMs = 300, staggerMs = 100) }
+        val ssh = sshLikeTab("Switch")
+        lateinit var local: TermSession
+        inst.runOnMainSync { local = service.newSession(SessionMode.SYSTEM); local.session.updateSize(80, 24) }
+        Thread.sleep(1_000) // The service's first network report settles; that is not a switch.
+        main { assertSame(ssh.session, current(ssh.tabId)?.session) }
+        try {
+            device.executeShellCommand("svc wifi disable")
+            val deadline = SystemClock.elapsedRealtime() + 20_000
+            while (SystemClock.elapsedRealtime() < deadline && manager.activeNetwork.let { it == null || it == before }) Thread.sleep(100)
+            assumeTrue("Emulator has a second network to switch to", manager.activeNetwork.let { it != null && it != before })
+            waitForReconnect(ssh, 10_000)
+            main {
+                assertSame("Local shells are never restarted", local.session, current(local.tabId)?.session)
+                assertTrue(local.alive.value)
+            }
+        } finally {
+            device.executeShellCommand("svc wifi enable")
+        }
+    }
+
     @Test fun endedBarShowsCountdownStopAndReconnectNow() {
         inst.runOnMainSync { service.reconnectTiming = AutoReconnect.Timing(firstRetryMs = 45_000, retryIntervalMs = 45_000, connectedLifetimeMs = 300) }
         val tab = sshLikeTab("Bar")

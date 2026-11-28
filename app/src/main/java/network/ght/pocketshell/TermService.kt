@@ -43,6 +43,8 @@ class TermSession(
     val customName: MutableState<String?> = mutableStateOf(null),
     val color: MutableState<String?> = mutableStateOf(null),
     val remoteWorkspace: RemoteWorkspace? = null,
+    /** False only for a tab restored as a local shell while automatic reconnect was off. */
+    val runsReconnectCommand: Boolean = reconnectCommand != null,
 ) {
     val displayName: String get() = customName.value ?: label.value
     val startupCommand: String? get() = reconnectCommand
@@ -91,7 +93,10 @@ class TermService : Service() {
     private val reconnectAttempts = HashMap<String, Int>()
     private val processStarted = HashMap<Int, Long>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private val networkReturned = Runnable { reconnectDroppedNow("network_returned") }
+    /** Android's default network as last settled, and the newest report waiting to settle. Main thread. */
+    private var defaultNetwork: Network? = null
+    private var reportedNetwork: Network? = null
+    private val networkReturned = Runnable { defaultNetworkSettled() }
     enum class RemovalState { IDLE, RUNNING, REMOVED, FAILED }
     val linuxRemovalState = mutableStateOf(RemovalState.IDLE)
     private val operations = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -522,17 +527,44 @@ class TermService : Service() {
     private fun watchNetwork() {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = networkBack()
-            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) { if (!blocked) networkBack() }
+            override fun onAvailable(network: Network) = networkBack(network)
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) { if (!blocked) networkBack(network) }
         }
         runCatching { manager.registerDefaultNetworkCallback(callback); networkCallback = callback }
             .onFailure { DiagnosticLog.record(this, "session", "network_watch_failed", it.javaClass.simpleName) }
     }
 
-    /** Binder thread. Coalesce a burst of network callbacks into one pass on the main thread. */
-    private fun networkBack() {
-        reconnectHandler.removeCallbacks(networkReturned)
-        reconnectHandler.postDelayed(networkReturned, reconnectTiming.networkSettleMs)
+    /** Connectivity thread. Coalesce a burst of network callbacks into one pass on the main thread. */
+    private fun networkBack(network: Network) {
+        reconnectHandler.post {
+            reportedNetwork = network
+            reconnectHandler.removeCallbacks(networkReturned)
+            reconnectHandler.postDelayed(networkReturned, reconnectTiming.networkSettleMs)
+        }
+    }
+
+    private fun defaultNetworkSettled() {
+        val network = reportedNetwork ?: return
+        val previous = defaultNetwork
+        defaultNetwork = network
+        // A different default network (Wi-Fi to cellular, a new VPN tunnel) leaves every open ssh
+        // connection on a dead route; ssh would only notice after ServerAlive gives up (90 s).
+        // The first report after start-up, or the same network returning, is not a switch.
+        if (previous != null && previous != network) reconnectLiveTabsAfterNetworkSwitch()
+        reconnectDroppedNow("network_returned")
+    }
+
+    private fun reconnectLiveTabsAfterNetworkSwitch() {
+        if (!WorkspacePrefs.autoReconnect(this) || !AutoReconnect.networkAvailable(this)) return
+        val live = sessions.filter { it.alive.value && it.runsReconnectCommand }
+        if (live.isEmpty()) return
+        DiagnosticLog.record(this, "session", "auto_reconnect_network_switched")
+        live.forEachIndexed { index, holder ->
+            reconnectHandler.postDelayed({
+                if (holder in sessions && holder.alive.value) runCatching { restartSession(holder) }
+                    .onFailure { DiagnosticLog.record(this, "session", "network_switch_reconnect_failed", it.javaClass.simpleName, holder.tabId) }
+            }, index * reconnectTiming.staggerMs)
+        }
     }
 
     private fun stopReconnectEngine() {
@@ -544,6 +576,8 @@ class TermService : Service() {
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
         }
         networkCallback = null
+        defaultNetwork = null
+        reportedNetwork = null
     }
 
     fun renameSession(holder: TermSession, name: String?) {
@@ -693,7 +727,8 @@ class TermService : Service() {
         recordHistory(id, tabId, session, session.emulator?.cursorRow ?: 0)
 
         val holder = TermSession(id, label, alive, session, entry.mode, tabId, reconnectCommand,
-            entry.connectionProfile, mutableStateOf(entry.customName), mutableStateOf(entry.color), entry.remoteWorkspace)
+            entry.connectionProfile, mutableStateOf(entry.customName), mutableStateOf(entry.color), entry.remoteWorkspace,
+            runsReconnectCommand = launchCommand != null)
         sessions.add(holder)
         // A restored terminal is immediately visible. Its service selection must
         // agree before Actions, hardware shortcuts, or saved-command routing run.
