@@ -237,7 +237,12 @@ class AutoReconnectUiTest {
             service.selectedSessionId.value = tab.id
         }
         ActivityScenario.launch(MainActivity::class.java).use {
-            assertTrue("Workspace loads", ToolbarRobot.workspaceReady(device, 10_000))
+            val ready = ToolbarRobot.workspaceReady(device, 10_000)
+            if (!ready) {
+                device.dumpWindowHierarchy(File(shots, "auto-reconnect-workspace-missing.xml"))
+                device.takeScreenshot(File(shots, "auto-reconnect-workspace-missing.png"))
+            }
+            assertTrue("Workspace loads", ready)
             write(tab, "exit 255\n")
             val countdown = device.wait(Until.hasObject(By.text(Pattern.compile("Connection lost · reconnecting in [0-9]+s"))), 8_000)
             if (!countdown) {
