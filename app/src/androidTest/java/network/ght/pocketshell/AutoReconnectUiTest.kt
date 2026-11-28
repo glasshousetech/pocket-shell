@@ -36,11 +36,15 @@ class AutoReconnectUiTest {
         WorkspacePrefs.setAutoReconnect(ctx, true)
         service = (serviceRule.bindService(Intent(ctx, TermService::class.java)) as TermService.LocalBinder).service
         inst.runOnMainSync { service.sessions.toList().forEach(service::closeSession) }
+        // The network tests turn Wi-Fi and airplane mode back on as they finish; start every test online.
+        val deadline = SystemClock.elapsedRealtime() + 30_000
+        while (!AutoReconnect.networkAvailable(ctx) && SystemClock.elapsedRealtime() < deadline) Thread.sleep(200)
     }
 
     @After fun tearDown() {
         if (!::service.isInitialized) return
         device.executeShellCommand("cmd connectivity airplane-mode disable")
+        device.executeShellCommand("svc wifi enable")
         WorkspacePrefs.setAutoReconnect(ctx, true)
         inst.runOnMainSync {
             service.reconnectTiming = AutoReconnect.Timing.DEFAULT
