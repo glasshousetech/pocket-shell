@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -167,6 +169,8 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         AppUpdater.activityStarted(this)
         UpdateCoordinator.start(this)
+        // Returning to the app retries dropped SSH tabs at once instead of waiting for the timer.
+        serviceState.value?.reconnectDroppedNow("app_opened")
     }
 
     override fun onStop() {
@@ -204,6 +208,31 @@ class MainActivity : ComponentActivity() {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+    }
+}
+
+/** Shown under an ended tab: what automatic reconnect is doing, with Reconnect now and Stop. */
+@Composable
+private fun SessionEndedBar(holder: TermSession, status: ReconnectStatus?, onReconnect: () -> Unit, onStop: () -> Unit) {
+    val next = status?.nextAttemptAt
+    var now by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+    LaunchedEffect(next) {
+        now = android.os.SystemClock.elapsedRealtime()
+        while (next != null && now < next) {
+            delay(((next - now) % 1_000L).let { if (it == 0L) 1_000L else it })
+            now = android.os.SystemClock.elapsedRealtime()
+        }
+    }
+    val secondsLeft = next?.let { ((it - now).coerceAtLeast(0L) + 999L) / 1_000L }
+    val retrying = status?.retrying == true
+    Row(Modifier.fillMaxWidth().background(RailSurfaceAlt).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(AutoReconnect.message(status, secondsLeft), color = RailDimText, maxLines = 2,
+            modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+        if (holder.reconnectCommand != null) TextButton(onClick = onReconnect) {
+            Text(if (retrying) "Reconnect now" else "Reconnect this tab")
+        }
+        if (retrying) TextButton(onClick = onStop) { Text("Stop") }
     }
 }
 
@@ -474,6 +503,7 @@ private fun PocketShellApp(service: TermService, keyImportMessage: String?, onIm
                 sidebarWidthDp = WorkspacePrefs.sidebarWidth(ctx)
                 toolbarKeySizeDp = WorkspacePrefs.toolbarKeySize(ctx)
                 service.refreshPowerPolicy()
+                service.autoReconnectPreferenceChanged()
             },
             initialKey = Secrets.apiKey(ctx),
             initialModel = Secrets.model(ctx),
@@ -837,17 +867,18 @@ private fun PocketShellApp(service: TermService, keyImportMessage: String?, onIm
         }
 
         if (!active.alive.value) {
-            Row(Modifier.fillMaxWidth().background(RailSurfaceAlt).padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("Session ended", color = RailDimText, modifier = Modifier.weight(1f))
-                if (active.reconnectCommand != null) TextButton(onClick = {
+            SessionEndedBar(
+                holder = active,
+                status = service.reconnectStatus[active.tabId],
+                onReconnect = {
                     runCatching { service.reconnectSession(active) }
                         .onSuccess { holder ->
                             selectedSessionId = holder.id
                             termViewRef.value?.let { it.attachSession(holder.session); it.onScreenUpdated() }
                         }.onFailure { setupError = it.message ?: "Could not reconnect this tab." }
-                }) { Text("Reconnect this tab") }
-            }
+                },
+                onStop = { service.stopReconnecting(active) },
+            )
         }
 
         if (copilotOpen) {

@@ -171,6 +171,7 @@ fun SettingsDialog(
     var keySize by remember { mutableIntStateOf(WorkspacePrefs.toolbarKeySize(ctx)) }
     var keepScreenOn by remember { mutableStateOf(WorkspacePrefs.keepScreenOn(ctx)) }
     var backgroundWork by remember { mutableStateOf(WorkspacePrefs.backgroundWork(ctx)) }
+    var autoReconnect by remember { mutableStateOf(WorkspacePrefs.autoReconnect(ctx)) }
     var diagnosticsMessage by remember { mutableStateOf<String?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -355,7 +356,12 @@ fun SettingsDialog(
                 Switch(modifier = Modifier.semantics { contentDescription = "Keep CPU awake" }, checked = backgroundWork, onCheckedChange = { backgroundWork = it; WorkspacePrefs.setBackgroundWork(ctx,it); onWorkspacePreferencesChanged() })
                 Text("Keep CPU awake for live sessions", color = RailOutText)
             }
-            Text("Keeping the CPU awake can use more battery. Turning it off lets Android suspend work; remote connections may disconnect. Ended tabs never hold the CPU awake.", color = RailDimText)
+            Text("Keeping the CPU awake can use more battery. Turning it off lets Android suspend work; remote connections may disconnect. Tabs that ended never hold the CPU awake; a tab reconnecting after a dropped connection does while a network is available.", color = RailDimText)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(modifier = Modifier.semantics { contentDescription = "Reconnect dropped SSH tabs" }, checked = autoReconnect, onCheckedChange = { autoReconnect = it; WorkspacePrefs.setAutoReconnect(ctx,it); onWorkspacePreferencesChanged() })
+                Text("Reconnect dropped SSH tabs automatically", color = RailOutText)
+            }
+            Text("A tab whose connection drops tries again after 3 seconds, then every 30 seconds until it is back, and right away when the network returns or you reopen Pocket Shell. It rejoins the same tmux session. Sign-in and host-key failures are not retried.", color = RailDimText)
             Text("Session transcripts", color = RailPromptText, fontFamily = RailMono, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Switch(
