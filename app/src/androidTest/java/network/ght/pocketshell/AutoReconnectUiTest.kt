@@ -201,10 +201,12 @@ class AutoReconnectUiTest {
         waitForReconnect(tab, 30_000)
     }
 
-    @Test fun networkSwitchReconnectsOpenSshTabsButNotLocalShells() {
+    @Test fun aNewDefaultNetworkReconnectsOpenSshTabsButNotLocalShells() {
+        // Android tears down sockets on a lost network and hands back a new Network when one returns,
+        // as after Wi-Fi to cellular. Airplane mode off and on produces that on any emulator.
         val manager = ctx.getSystemService(android.net.ConnectivityManager::class.java)
         val before = manager.activeNetwork
-        assumeTrue("Needs a network to start with", before != null)
+        assertNotNull("Starts online", before)
         inst.runOnMainSync { service.reconnectTiming = AutoReconnect.Timing(networkSettleMs = 300, staggerMs = 100) }
         val ssh = sshLikeTab("Switch")
         lateinit var local: TermSession
@@ -212,17 +214,17 @@ class AutoReconnectUiTest {
         Thread.sleep(1_000) // The service's first network report settles; that is not a switch.
         main { assertSame(ssh.session, service.sessions.first { it.tabId == ssh.tabId }.session) }
         try {
-            device.executeShellCommand("svc wifi disable")
-            val deadline = SystemClock.elapsedRealtime() + 20_000
-            while (SystemClock.elapsedRealtime() < deadline && manager.activeNetwork.let { it == null || it == before }) Thread.sleep(100)
-            assumeTrue("Emulator has a second network to switch to", manager.activeNetwork.let { it != null && it != before })
-            waitForReconnect(ssh, 10_000)
-            main {
-                assertSame("Local shells are never restarted", local.session, service.sessions.first { it.tabId == local.tabId }.session)
-                assertTrue(local.alive.value)
-            }
+            device.executeShellCommand("cmd connectivity airplane-mode enable")
+            waitUntil("network to go away", 20_000) { manager.activeNetwork == null }
+            main { assertSame("Open tabs are left alone while offline", ssh.session, service.sessions.first { it.tabId == ssh.tabId }.session) }
         } finally {
-            device.executeShellCommand("svc wifi enable")
+            device.executeShellCommand("cmd connectivity airplane-mode disable")
+        }
+        waitUntil("a new default network", 30_000) { manager.activeNetwork.let { it != null && it != before } }
+        waitForReconnect(ssh, 10_000)
+        main {
+            assertSame("Local shells are never restarted", local.session, service.sessions.first { it.tabId == local.tabId }.session)
+            assertTrue(local.alive.value)
         }
     }
 
