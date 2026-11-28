@@ -10,6 +10,9 @@ object WorkspacePrefs {
     fun setKeepScreenOn(context: Context, value: Boolean) { prefs(context).edit().putBoolean("keep_screen_on",value).apply() }
     fun backgroundWork(context: Context) = prefs(context).getBoolean("background_work",true)
     fun setBackgroundWork(context: Context, value: Boolean) { prefs(context).edit().putBoolean("background_work",value).apply() }
+    /** SSH tabs reconnect on their own after a dropped connection ([AutoReconnect]). */
+    fun autoReconnect(context: Context) = prefs(context).getBoolean("auto_reconnect",true)
+    fun setAutoReconnect(context: Context, value: Boolean) { prefs(context).edit().putBoolean("auto_reconnect",value).apply() }
     /** The workspace menu (tab sidebar on wide screens, tab and action rows on phones) is folded away. */
     fun workspaceCollapsed(context: Context) = prefs(context).getBoolean("workspace_collapsed",false)
     fun setWorkspaceCollapsed(context: Context, value: Boolean) { prefs(context).edit().putBoolean("workspace_collapsed",value).apply() }

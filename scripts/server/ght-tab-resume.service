@@ -1,0 +1,12 @@
+[Unit]
+Description=Pocket Shell tab resume: notes which agent conversation each tab runs
+Documentation=https://github.com/glasshousetech/pocket-shell/blob/master/docs/auto-reconnect-20261128.md
+
+[Service]
+ExecStart=%h/.local/bin/ght-tab-resume record --loop
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target

@@ -8,12 +8,15 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -40,6 +43,8 @@ class TermSession(
     val customName: MutableState<String?> = mutableStateOf(null),
     val color: MutableState<String?> = mutableStateOf(null),
     val remoteWorkspace: RemoteWorkspace? = null,
+    /** False only for a tab restored as a local shell while automatic reconnect was off. */
+    val runsReconnectCommand: Boolean = reconnectCommand != null,
 ) {
     val displayName: String get() = customName.value ?: label.value
     val startupCommand: String? get() = reconnectCommand
@@ -78,6 +83,20 @@ class TermService : Service() {
     val reviewedTextErrors = mutableStateMapOf<Int, String>()
     val keyImportMessage = mutableStateOf<String?>(null)
     val copilot = CopilotState()
+
+    /** What each dropped SSH tab is doing about it, keyed by tab identity. See [AutoReconnect]. */
+    val reconnectStatus = mutableStateMapOf<String, ReconnectStatus>()
+    /** Tests shorten the schedule; the app keeps [AutoReconnect.Timing.DEFAULT]. */
+    internal var reconnectTiming = AutoReconnect.Timing.DEFAULT
+    private val reconnectHandler = Handler(Looper.getMainLooper())
+    private val reconnectTasks = HashMap<String, Runnable>()
+    private val reconnectAttempts = HashMap<String, Int>()
+    private val processStarted = HashMap<Int, Long>()
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    /** Android's default network as last settled, and the newest report waiting to settle. Main thread. */
+    private var defaultNetwork: Network? = null
+    private var reportedNetwork: Network? = null
+    private val networkReturned = Runnable { defaultNetworkSettled() }
     enum class RemovalState { IDLE, RUNNING, REMOVED, FAILED }
     val linuxRemovalState = mutableStateOf(RemovalState.IDLE)
     private val operations = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -272,6 +291,7 @@ class TermService : Service() {
         restoreFromSnapshot()
         jobs // Recover watches and verified results on every cold service start.
         snapshotHandler.postDelayed(snapshotTask, SNAPSHOT_INTERVAL_MS)
+        watchNetwork()
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -351,8 +371,9 @@ class TermService : Service() {
             tabId = tabId,
             onRedraw = { s -> onRedraw?.invoke(s); historyDirty.add(id); TranscriptLogger.onRedraw(this, id, mode, s) },
             onTitle = { s -> s.title?.takeIf { it.isNotBlank() }?.let { label.value = it } },
-            onFinished = { s -> alive.value = false; DiagnosticLog.record(this, "session", "process_exit", tabId = tabId, exitCode = s.exitStatus); refreshNotification() },
+            onFinished = { s -> sessionFinished(id, tabId, s, alive) },
         )
+        processStarted[id] = SystemClock.elapsedRealtime()
         recordHistory(id, tabId, session, 0)
         val holder = TermSession(id, label, alive, session, mode, tabId, command, connectionProfile,
             mutableStateOf(TabNames.normalize(customName)), mutableStateOf(TabColors.byId(color)?.id), remoteWorkspace)
@@ -374,6 +395,11 @@ class TermService : Service() {
             val replacement = newSession(holder.mode, command, holder.tabId, holder.connectionProfile,
                 holder.customName.value, holder.color.value, holder.remoteWorkspace)
             replacement.label.value = holder.label.value
+            // Start the process now, at the old screen size, so a tab reconnects even while another
+            // tab is on screen. The terminal view resizes it when it is shown.
+            val columns = holder.session.emulator?.mColumns ?: DEFAULT_COLUMNS
+            val rows = holder.session.emulator?.mRows ?: DEFAULT_ROWS
+            replacement.session.updateSize(columns, rows)
             sessions.remove(replacement)
             sessions.add(index, replacement)
             reviewedTextDrafts.remove(holder.id)?.let { reviewedTextDrafts[replacement.id] = it }
@@ -383,8 +409,11 @@ class TermService : Service() {
             TranscriptLogger.reset(holder.id)
             historyRecorders.remove(holder.id)?.close()
             forgetHistory(holder.id)
+            cancelReconnect(holder.tabId)
+            reconnectStatus.remove(holder.tabId)
             persistSnapshot()
             DiagnosticLog.record(this, "session", "reconnect_started", tabId = holder.tabId)
+            refreshNotification()
             replacement
         } catch (error: Exception) {
             sessions.add(index, holder)
@@ -392,6 +421,176 @@ class TermService : Service() {
             DiagnosticLog.record(this, "session", "reconnect_failed", error.javaClass.simpleName, holder.tabId)
             throw error
         }
+    }
+
+    private fun sessionFinished(id: Int, tabId: String, session: TerminalSession, alive: MutableState<Boolean>) {
+        alive.value = false
+        DiagnosticLog.record(this, "session", "process_exit", tabId = tabId, exitCode = session.exitStatus)
+        val startedAt = processStarted.remove(id)
+        // A closed or replaced tab is no longer in the list; only a tab still open can reconnect.
+        sessions.firstOrNull { it.id == id && it.session === session }?.let { afterSessionExit(it, startedAt) }
+        refreshNotification()
+    }
+
+    /** Decide whether an ended tab reconnects on its own ([AutoReconnect]). Main thread. */
+    private fun afterSessionExit(holder: TermSession, startedAt: Long?) {
+        val tabId = holder.tabId
+        cancelReconnect(tabId)
+        // A tab restored as a local shell (reconnect was off then) only reconnects when the user asks.
+        if (holder.reconnectCommand == null || !holder.runsReconnectCommand || !WorkspacePrefs.autoReconnect(this)) {
+            forgetReconnect(tabId); return
+        }
+        val exit = holder.session.exitStatus
+        val lifetime = startedAt?.let { SystemClock.elapsedRealtime() - it } ?: 0L
+        val tail = runCatching { TerminalSnapshot.tail(holder.session, maxChars = 4_000, maxRows = 24) }.getOrDefault("")
+        when (AutoReconnect.classify(exit, tail, connected = lifetime >= reconnectTiming.connectedLifetimeMs)) {
+            AutoReconnect.Outcome.ENDED -> forgetReconnect(tabId)
+            AutoReconnect.Outcome.SIGN_IN_FAILED -> {
+                reconnectStatus[tabId] = ReconnectStatus(ReconnectStatus.Phase.SIGN_IN_FAILED, reconnectAttempts[tabId] ?: 0, null)
+                DiagnosticLog.record(this, "session", "auto_reconnect_paused", "SignInFailed", tabId, exit)
+            }
+            AutoReconnect.Outcome.RETRY -> {
+                // A connection that had been up starts a new outage; a short-lived process was a
+                // failed attempt (automatic or by hand) and adds to the current one.
+                reconnectAttempts[tabId] = if (lifetime >= reconnectTiming.connectedLifetimeMs) 0 else (reconnectAttempts[tabId] ?: 0) + 1
+                if (AutoReconnect.networkAvailable(this)) {
+                    scheduleReconnect(tabId, reconnectTiming.delayAfterDrop(lifetime))
+                    DiagnosticLog.record(this, "session", "auto_reconnect_scheduled", tabId = tabId, exitCode = exit)
+                } else {
+                    // Offline: say so, and let the network callback start the attempt the moment a
+                    // route is back. The interval is only the backstop.
+                    scheduleReconnect(tabId, reconnectTiming.retryIntervalMs, ReconnectStatus.Phase.WAITING_FOR_NETWORK)
+                    DiagnosticLog.record(this, "session", "auto_reconnect_waiting_network", tabId = tabId, exitCode = exit)
+                }
+            }
+        }
+    }
+
+    private fun scheduleReconnect(tabId: String, delayMs: Long, phase: ReconnectStatus.Phase = ReconnectStatus.Phase.SCHEDULED) {
+        cancelReconnect(tabId)
+        val task = Runnable { reconnectTasks.remove(tabId); attemptReconnect(tabId) }
+        reconnectTasks[tabId] = task
+        reconnectHandler.postDelayed(task, delayMs)
+        reconnectStatus[tabId] = ReconnectStatus(phase, reconnectAttempts[tabId] ?: 0,
+            if (phase == ReconnectStatus.Phase.SCHEDULED) SystemClock.elapsedRealtime() + delayMs else null)
+    }
+
+    private fun attemptReconnect(tabId: String) {
+        val holder = sessions.firstOrNull { it.tabId == tabId }
+        if (holder == null || holder.alive.value || holder.reconnectCommand == null || !WorkspacePrefs.autoReconnect(this)) {
+            forgetReconnect(tabId); refreshNotification(); return
+        }
+        if (!AutoReconnect.networkAvailable(this)) {
+            // The network callback retries the moment Android has a route again; this timer is the backstop.
+            val wasWaiting = reconnectStatus[tabId]?.phase == ReconnectStatus.Phase.WAITING_FOR_NETWORK
+            scheduleReconnect(tabId, reconnectTiming.retryIntervalMs, ReconnectStatus.Phase.WAITING_FOR_NETWORK)
+            if (!wasWaiting) DiagnosticLog.record(this, "session", "auto_reconnect_waiting_network", tabId = tabId)
+            refreshNotification()
+            return
+        }
+        DiagnosticLog.record(this, "session", "auto_reconnect_attempt", tabId = tabId)
+        runCatching { reconnectSession(holder) }.onFailure {
+            // reconnectSession kept the ended tab and logged why; keep trying on the normal cadence.
+            scheduleReconnect(tabId, reconnectTiming.retryIntervalMs)
+            refreshNotification()
+        }
+    }
+
+    /** Try every dropped tab now: the network came back or the user returned to the app. */
+    fun reconnectDroppedNow(reason: String) {
+        if (!WorkspacePrefs.autoReconnect(this)) return
+        val due = sessions.filter { !it.alive.value && reconnectStatus[it.tabId]?.retrying == true }
+        if (due.isEmpty()) return
+        DiagnosticLog.record(this, "session", "auto_reconnect_" + reason)
+        due.forEachIndexed { index, holder -> scheduleReconnect(holder.tabId, index * reconnectTiming.staggerMs) }
+        refreshNotification()
+    }
+
+    /** The user chose to stop this tab's automatic attempts; Reconnect still works by hand. */
+    fun stopReconnecting(holder: TermSession) {
+        cancelReconnect(holder.tabId)
+        reconnectStatus[holder.tabId] = ReconnectStatus(ReconnectStatus.Phase.STOPPED, reconnectAttempts[holder.tabId] ?: 0, null)
+        DiagnosticLog.record(this, "session", "auto_reconnect_stopped", tabId = holder.tabId)
+        refreshNotification()
+    }
+
+    /** Settings › Sessions changed the automatic reconnect switch. */
+    fun autoReconnectPreferenceChanged() {
+        if (WorkspacePrefs.autoReconnect(this)) {
+            sessions.filter { !it.alive.value && it.tabId !in reconnectStatus }.forEach { afterSessionExit(it, null) }
+        } else {
+            reconnectHandler.removeCallbacksAndMessages(null) // Includes staggered network-switch restarts.
+            reconnectTasks.clear()
+            sessions.forEach { if (reconnectStatus[it.tabId]?.retrying == true) forgetReconnect(it.tabId) }
+        }
+        refreshNotification()
+    }
+
+    private fun cancelReconnect(tabId: String) {
+        reconnectTasks.remove(tabId)?.let(reconnectHandler::removeCallbacks)
+    }
+
+    private fun forgetReconnect(tabId: String) {
+        cancelReconnect(tabId)
+        reconnectStatus.remove(tabId)
+        reconnectAttempts.remove(tabId)
+    }
+
+    private fun watchNetwork() {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = networkBack(network)
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) { if (!blocked) networkBack(network) }
+        }
+        runCatching { manager.registerDefaultNetworkCallback(callback); networkCallback = callback }
+            .onFailure { DiagnosticLog.record(this, "session", "network_watch_failed", it.javaClass.simpleName) }
+    }
+
+    /** Connectivity thread. Coalesce a burst of network callbacks into one pass on the main thread. */
+    private fun networkBack(network: Network) {
+        reconnectHandler.post {
+            reportedNetwork = network
+            reconnectHandler.removeCallbacks(networkReturned)
+            reconnectHandler.postDelayed(networkReturned, reconnectTiming.networkSettleMs)
+        }
+    }
+
+    private fun defaultNetworkSettled() {
+        val network = reportedNetwork ?: return
+        val previous = defaultNetwork
+        defaultNetwork = network
+        // A different default network (Wi-Fi to cellular, a new VPN tunnel) leaves every open ssh
+        // connection on a dead route; ssh would only notice after ServerAlive gives up (90 s).
+        // The first report after start-up, or the same network returning, is not a switch.
+        if (previous != null && previous != network) reconnectLiveTabsAfterNetworkSwitch()
+        reconnectDroppedNow("network_returned")
+    }
+
+    private fun reconnectLiveTabsAfterNetworkSwitch() {
+        if (!WorkspacePrefs.autoReconnect(this) || !AutoReconnect.networkAvailable(this)) return
+        val live = sessions.filter { it.alive.value && it.runsReconnectCommand }
+        if (live.isEmpty()) return
+        DiagnosticLog.record(this, "session", "auto_reconnect_network_switched")
+        live.forEachIndexed { index, holder ->
+            reconnectHandler.postDelayed({
+                // The user may have turned automatic reconnect off since the switch.
+                if (holder in sessions && holder.alive.value && WorkspacePrefs.autoReconnect(this)) runCatching { restartSession(holder) }
+                    .onFailure { DiagnosticLog.record(this, "session", "network_switch_reconnect_failed", it.javaClass.simpleName, holder.tabId) }
+            }, index * reconnectTiming.staggerMs)
+        }
+    }
+
+    private fun stopReconnectEngine() {
+        reconnectHandler.removeCallbacksAndMessages(null)
+        reconnectTasks.clear()
+        reconnectStatus.clear()
+        reconnectAttempts.clear()
+        networkCallback?.let { callback ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
+        }
+        networkCallback = null
+        defaultNetwork = null
+        reportedNetwork = null
     }
 
     fun renameSession(holder: TermSession, name: String?) {
@@ -441,6 +640,7 @@ class TermService : Service() {
 
     fun closeSession(holder: TermSession) {
         DiagnosticLog.record(this, "session", "close_requested", tabId = holder.tabId)
+        forgetReconnect(holder.tabId)
         val previousIndex = sessions.indexOf(holder)
         runCatching { holder.session.finishIfRunning() }
         sessions.remove(holder)
@@ -504,6 +704,10 @@ class TermService : Service() {
         val resumeCommand = entry.remoteWorkspace?.let { workspace ->
             entry.connectionProfile?.let { "exec " + RemoteWorkspaces.attachCommand(it, workspace) }
         }
+        val reconnectCommand = resumeCommand ?: entry.connectionProfile?.command(tabId) ?: entry.startupCommand
+        // After Android ended the app, an SSH tab reconnects with its own identity (rejoining its
+        // tmux session) instead of coming back as a local shell that needs a manual reconnect.
+        val launchCommand = resumeCommand ?: reconnectCommand?.takeIf { WorkspacePrefs.autoReconnect(this) }
         val fallbackPrefix = if (entry.mode == SessionMode.LINUX) "linux" else "sh"
         val label = mutableStateOf(entry.title.ifBlank { "$fallbackPrefix $id" })
         val alive = mutableStateOf(true)
@@ -511,12 +715,13 @@ class TermService : Service() {
             this,
             entry.mode,
             cwd = entry.cwd,
-            startupCommand = resumeCommand,
+            startupCommand = launchCommand,
             tabId = tabId,
             onRedraw = { s -> onRedraw?.invoke(s); historyDirty.add(id); TranscriptLogger.onRedraw(this, id, entry.mode, s) },
             onTitle = { s -> s.title?.takeIf { it.isNotBlank() }?.let { label.value = it } },
-            onFinished = { s -> alive.value = false; DiagnosticLog.record(this, "session", "process_exit", tabId = tabId, exitCode = s.exitStatus); refreshNotification() },
+            onFinished = { s -> sessionFinished(id, tabId, s, alive) },
         )
+        processStarted[id] = SystemClock.elapsedRealtime()
         // Spawn now, at a default size — TerminalView.attachSession() later just
         // resizes this (reflowing the buffer) rather than respawning, since the
         // emulator already exists. That lets us inject the saved scrollback
@@ -526,14 +731,17 @@ class TermService : Service() {
         // before 0.6.0-rc.11, the whole scrollback). Add them, then replay the recent end of the history.
         if (entry.transcript.isNotBlank()) SessionHistory.append(this, tabId, entry.transcript.trimEnd() + "\n")
         val history = SessionHistory.tail(this, tabId, RESTORED_SCROLLBACK_LINES)
-        injectRestoredTranscript(session, history, entry.restoreNotice ?:
-            if (resumeCommand != null) "Reconnecting to the saved remote workspace; output above is historical." else null)
+        injectRestoredTranscript(session, history, entry.restoreNotice ?: when {
+            resumeCommand != null -> "Reconnecting to the saved remote workspace; output above is historical."
+            launchCommand != null -> "Reconnecting this SSH tab; output above is historical."
+            else -> null
+        })
         // Everything now above the cursor is already in the history file.
         recordHistory(id, tabId, session, session.emulator?.cursorRow ?: 0)
 
-        val holder = TermSession(id, label, alive, session, entry.mode, tabId,
-            resumeCommand ?: entry.connectionProfile?.command(tabId) ?: entry.startupCommand,
-            entry.connectionProfile, mutableStateOf(entry.customName), mutableStateOf(entry.color), entry.remoteWorkspace)
+        val holder = TermSession(id, label, alive, session, entry.mode, tabId, reconnectCommand,
+            entry.connectionProfile, mutableStateOf(entry.customName), mutableStateOf(entry.color), entry.remoteWorkspace,
+            runsReconnectCommand = launchCommand != null)
         sessions.add(holder)
         // A restored terminal is immediately visible. Its service selection must
         // agree before Actions, hardware shortcuts, or saved-command routing run.
@@ -610,6 +818,7 @@ class TermService : Service() {
     private fun shutdown() {
         onRedraw = null
         snapshotHandler.removeCallbacks(snapshotTask)
+        stopReconnectEngine()
         // The user explicitly asked to exit — this is a deliberate close, not an
         // accidental kill, so there's nothing to offer back on next launch.
         SessionStore.clear(this)
@@ -660,10 +869,13 @@ class TermService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val n = sessions.count { it.alive.value }
+        val reconnecting = sessions.count { !it.alive.value && reconnectStatus[it.tabId]?.retrying == true }
+        val running = if (n == 1) "1 session running" else "$n sessions running"
+        val summary = if (reconnecting > 0) "$running · $reconnecting reconnecting" else running
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_terminal)
             .setContentTitle("Pocket Shell")
-            .setContentText(if (filesState.isInitialized() && files.busy) "File operation in progress · $n sessions" else if (jobsState.isInitialized() && jobs.monitoring) "Watching remote jobs · $n sessions" else if (n == 1) "1 session running" else "$n sessions running")
+            .setContentText(if (filesState.isInitialized() && files.busy) "File operation in progress · $n sessions" else if (jobsState.isInitialized() && jobs.monitoring) "Watching remote jobs · $n sessions" else summary)
             .setOngoing(true)
             .setShowWhen(false)
             .setContentIntent(open)
@@ -695,7 +907,7 @@ class TermService : Service() {
     }
 
     private fun applyPowerPolicy() {
-        if ((sessions.any { it.alive.value } || (filesState.isInitialized() && files.busy) || (jobsState.isInitialized() && (jobs.monitoring || jobs.busy))) && WorkspacePrefs.backgroundWork(this)) acquireWakeLock()
+        if ((sessions.any { it.alive.value || reconnectStatus[it.tabId]?.phase == ReconnectStatus.Phase.SCHEDULED } || (filesState.isInitialized() && files.busy) || (jobsState.isInitialized() && (jobs.monitoring || jobs.busy))) && WorkspacePrefs.backgroundWork(this)) acquireWakeLock()
         else releaseWakeLock()
     }
 
@@ -713,6 +925,7 @@ class TermService : Service() {
         operations.cancel()
         sessions.forEach { TranscriptLogger.reset(it.id) }
         snapshotHandler.removeCallbacks(snapshotTask)
+        stopReconnectEngine()
         // Graceful stops (e.g. system shutdown) get one last save too; kills that
         // skip onDestroy entirely are exactly why the periodic timer exists.
         historyRecorders.values.forEach { it.flush() }

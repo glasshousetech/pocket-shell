@@ -22,8 +22,8 @@ android {
         applicationId = "network.ght.pocketshell"
         minSdk = 26
         targetSdk = 34
-        versionCode = 36
-        versionName = "0.7.2"
+        versionCode = 37
+        versionName = "0.7.3"
         // Direct (dl.ght.network) builds update themselves in-app; Google Play builds pass -PghtPlay and leave updates to Play.
         buildConfigField("boolean", "DIRECT_UPDATES", if (project.hasProperty("ghtPlay")) "false" else "true")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
