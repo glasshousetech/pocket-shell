@@ -133,7 +133,9 @@ class AutoReconnectUiTest {
         val tabId = tab.tabId
         for (failed in 1..3) {
             write(tab, "exit 255\n")
-            waitUntil("retry after $failed failed tries", 5_000) { service.reconnectStatus[tabId]?.attempts == failed && !tab.alive.value }
+            waitUntil("scheduled retry after $failed failed tries", 5_000) {
+                service.reconnectStatus[tabId]?.let { it.attempts == failed && it.phase == ReconnectStatus.Phase.SCHEDULED } == true && !tab.alive.value
+            }
             val wait = main { checkNotNull(service.reconnectStatus[tabId]?.nextAttemptAt) - SystemClock.elapsedRealtime() }
             assertTrue("Next try is one interval away ($wait ms)", wait in 1..1_500)
             tab = waitForReconnect(tab, 5_000)
