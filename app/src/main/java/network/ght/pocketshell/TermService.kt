@@ -450,8 +450,15 @@ class TermService : Service() {
                 // A connection that had been up starts a new outage; a short-lived process was a
                 // failed attempt (automatic or by hand) and adds to the current one.
                 reconnectAttempts[tabId] = if (lifetime >= reconnectTiming.connectedLifetimeMs) 0 else (reconnectAttempts[tabId] ?: 0) + 1
-                scheduleReconnect(tabId, reconnectTiming.delayAfterDrop(lifetime))
-                DiagnosticLog.record(this, "session", "auto_reconnect_scheduled", tabId = tabId, exitCode = exit)
+                if (AutoReconnect.networkAvailable(this)) {
+                    scheduleReconnect(tabId, reconnectTiming.delayAfterDrop(lifetime))
+                    DiagnosticLog.record(this, "session", "auto_reconnect_scheduled", tabId = tabId, exitCode = exit)
+                } else {
+                    // Offline: say so, and let the network callback start the attempt the moment a
+                    // route is back. The interval is only the backstop.
+                    scheduleReconnect(tabId, reconnectTiming.retryIntervalMs, ReconnectStatus.Phase.WAITING_FOR_NETWORK)
+                    DiagnosticLog.record(this, "session", "auto_reconnect_waiting_network", tabId = tabId, exitCode = exit)
+                }
             }
         }
     }

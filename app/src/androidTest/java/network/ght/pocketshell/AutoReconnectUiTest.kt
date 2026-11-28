@@ -184,7 +184,7 @@ class AutoReconnectUiTest {
             waitUntil("network to go away", 20_000) { !AutoReconnect.networkAvailable(ctx) }
             write(tab, "exit 255\n")
             waitUntil("tab to wait for a network", 5_000) { service.reconnectStatus[tab.tabId]?.phase == ReconnectStatus.Phase.WAITING_FOR_NETWORK }
-            main { assertSame("No attempt is made without a network", tab.session, current(tab.tabId)?.session) }
+            main { assertSame("No attempt is made without a network", tab.session, service.sessions.first { it.tabId == tab.tabId }.session) }
         } finally {
             device.executeShellCommand("cmd connectivity airplane-mode disable")
         }
@@ -201,7 +201,7 @@ class AutoReconnectUiTest {
         lateinit var local: TermSession
         inst.runOnMainSync { local = service.newSession(SessionMode.SYSTEM); local.session.updateSize(80, 24) }
         Thread.sleep(1_000) // The service's first network report settles; that is not a switch.
-        main { assertSame(ssh.session, current(ssh.tabId)?.session) }
+        main { assertSame(ssh.session, service.sessions.first { it.tabId == ssh.tabId }.session) }
         try {
             device.executeShellCommand("svc wifi disable")
             val deadline = SystemClock.elapsedRealtime() + 20_000
@@ -209,7 +209,7 @@ class AutoReconnectUiTest {
             assumeTrue("Emulator has a second network to switch to", manager.activeNetwork.let { it != null && it != before })
             waitForReconnect(ssh, 10_000)
             main {
-                assertSame("Local shells are never restarted", local.session, current(local.tabId)?.session)
+                assertSame("Local shells are never restarted", local.session, service.sessions.first { it.tabId == local.tabId }.session)
                 assertTrue(local.alive.value)
             }
         } finally {
@@ -220,9 +220,15 @@ class AutoReconnectUiTest {
     @Test fun endedBarShowsCountdownStopAndReconnectNow() {
         inst.runOnMainSync { service.reconnectTiming = AutoReconnect.Timing(firstRetryMs = 45_000, retryIntervalMs = 45_000, connectedLifetimeMs = 300) }
         val tab = sshLikeTab("Bar")
-        inst.runOnMainSync { service.selectedSessionId.value = tab.id }
+        inst.runOnMainSync {
+            // A live Linux-labelled tab satisfies the first-run gate without provisioning a guest.
+            val real = service.newSession(SessionMode.SYSTEM)
+            real.session.updateSize(80, 24)
+            service.sessions[service.sessions.indexOf(real)] = TermSession(real.id, real.label, real.alive, real.session, SessionMode.LINUX, real.tabId)
+            service.selectedSessionId.value = tab.id
+        }
         ActivityScenario.launch(MainActivity::class.java).use {
-            assertTrue(ToolbarRobot.workspaceReady(device, 10_000))
+            assertTrue("Workspace loads", ToolbarRobot.workspaceReady(device, 10_000))
             write(tab, "exit 255\n")
             assertTrue("Countdown shown", device.wait(Until.hasObject(By.text(Pattern.compile("Connection lost · reconnecting in [0-9]+s"))), 8_000))
             assertTrue(device.hasObject(By.text("Reconnect now")))
