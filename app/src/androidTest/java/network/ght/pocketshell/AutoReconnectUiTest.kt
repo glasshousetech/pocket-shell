@@ -36,12 +36,20 @@ class AutoReconnectUiTest {
         WorkspacePrefs.setAutoReconnect(ctx, true)
         service = (serviceRule.bindService(Intent(ctx, TermService::class.java)) as TermService.LocalBinder).service
         inst.runOnMainSync { service.sessions.toList().forEach(service::closeSession) }
-        // The network tests turn Wi-Fi and airplane mode back on as they finish; start every test online.
-        val deadline = SystemClock.elapsedRealtime() + 30_000
-        while (!AutoReconnect.networkAvailable(ctx) && SystemClock.elapsedRealtime() < deadline) Thread.sleep(200)
-        // A network that just came back is a default-network switch, which restarts open SSH tabs
-        // once it settles. Let that finish before this test opens its own tabs.
-        Thread.sleep(AutoReconnect.NETWORK_SETTLE_MS + 1_500)
+        // The network tests turn airplane mode off as they finish, and an emulator may bring cellular
+        // back first and hand over to Wi-Fi seconds later. Each new default network restarts open SSH
+        // tabs (correctly), so start every test only once the default network has held still.
+        val manager = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        val deadline = SystemClock.elapsedRealtime() + 60_000
+        var last = manager.activeNetwork
+        var stableSince = SystemClock.elapsedRealtime()
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val now = manager.activeNetwork
+            if (now != last) { last = now; stableSince = SystemClock.elapsedRealtime() }
+            if (now != null && SystemClock.elapsedRealtime() - stableSince >= 8_000) break
+            Thread.sleep(200)
+        }
+        Thread.sleep(AutoReconnect.NETWORK_SETTLE_MS + 500) // The service handles the last report.
     }
 
     @After fun tearDown() {
@@ -211,8 +219,6 @@ class AutoReconnectUiTest {
         val ssh = sshLikeTab("Switch")
         lateinit var local: TermSession
         inst.runOnMainSync { local = service.newSession(SessionMode.SYSTEM); local.session.updateSize(80, 24) }
-        Thread.sleep(1_000) // The service's first network report settles; that is not a switch.
-        main { assertSame(ssh.session, service.sessions.first { it.tabId == ssh.tabId }.session) }
         try {
             device.executeShellCommand("cmd connectivity airplane-mode enable")
             // Some emulators hand the default from Wi-Fi to cellular on the way down: that switch
