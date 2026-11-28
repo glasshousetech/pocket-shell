@@ -234,7 +234,12 @@ class AutoReconnectUiTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             assertTrue("Workspace loads", ToolbarRobot.workspaceReady(device, 10_000))
             write(tab, "exit 255\n")
-            assertTrue("Countdown shown", device.wait(Until.hasObject(By.text(Pattern.compile("Connection lost · reconnecting in [0-9]+s"))), 8_000))
+            val countdown = device.wait(Until.hasObject(By.text(Pattern.compile("Connection lost · reconnecting in [0-9]+s"))), 8_000)
+            if (!countdown) {
+                device.dumpWindowHierarchy(File(shots, "auto-reconnect-countdown-missing.xml"))
+                device.takeScreenshot(File(shots, "auto-reconnect-countdown-missing.png"))
+            }
+            assertTrue("Countdown shown (status ${main { service.reconnectStatus[tab.tabId] }}, alive ${main { tab.alive.value }})", countdown)
             assertTrue(device.hasObject(By.text("Reconnect now")))
             device.waitForIdle(); device.takeScreenshot(File(shots, "auto-reconnect-countdown.png"))
 

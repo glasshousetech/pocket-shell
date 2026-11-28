@@ -4,7 +4,7 @@
 # agents-<GHT_TAB_ID> session asks; ght-tab-resume decides, once per loss.
 if [[ $- == *i* && -n ${TMUX:-} && -n ${GHT_TAB_ID:-} && -z ${GHT_TAB_RESUME_CHECKED:-} && -x $HOME/.local/bin/ght-tab-resume ]]; then
   export GHT_TAB_RESUME_CHECKED=1
-  mapfile -t _ght_resume < <("$HOME/.local/bin/ght-tab-resume" claim)
+  mapfile -d '' -t _ght_resume < <("$HOME/.local/bin/ght-tab-resume" claim)
   if (( ${#_ght_resume[@]} >= 3 )); then
     printf '\n[Pocket Shell] This tab lost its session (server restart). Resuming its %s conversation%s.\n[Pocket Shell] Exit the agent to get a normal shell.\n\n' \
       "${_ght_resume[0]}" "${_ght_resume[3]:+: ${_ght_resume[3]}}"

@@ -55,11 +55,17 @@ object AutoReconnect {
         "Bad owner or permissions",
     )
 
-    /** Decide what an ended SSH tab should do from its exit status and the last lines on its screen. */
-    fun classify(exitStatus: Int, screenTail: String): Outcome {
+    /**
+     * Decide what an ended SSH tab should do. [connected] says the process lived long enough to
+     * have connected: a session that was up is always retried, because the remote screen (an
+     * agent conversation, a nested ssh) can show any text, including sign-in errors. Only an
+     * attempt that never connected is checked for ssh's own final lines (with the terminal's "Process completed" line, the last four).
+     */
+    fun classify(exitStatus: Int, screenTail: String, connected: Boolean): Outcome {
         if (exitStatus in killedBySystem) return Outcome.RETRY
         if (exitStatus != SSH_FAILURE_EXIT) return Outcome.ENDED
-        val lastLines = screenTail.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(8)
+        if (connected) return Outcome.RETRY
+        val lastLines = screenTail.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(4)
         val signInFailed = lastLines.any { line -> notRetryable.any { line.contains(it, ignoreCase = true) } }
         return if (signInFailed) Outcome.SIGN_IN_FAILED else Outcome.RETRY
     }

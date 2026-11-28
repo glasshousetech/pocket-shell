@@ -13,6 +13,8 @@ conversation each tab's session is running: Claude Code session id from
 a freshly created ``agents-<tab>`` session) hands the shell that conversation to
 resume, once, if the agent was still running when the session was lost. A
 conversation the user had exited, or one already open elsewhere, is left alone.
+Known gap: an agent exited within one recording interval (5 s) before a server
+loss is still recorded as running and is resumed.
 
 Logs: ~/.local/state/ght-tab-resume/events.log and the journal (tag ght-tab-resume).
 Never records conversation text, prompts or command arguments.
@@ -105,13 +107,17 @@ def agent_kind(pid: int) -> str | None:
     exe = os.path.basename(args[0])
     if exe == "claude" or (exe == "node" and len(args) > 1 and os.path.basename(args[1]) == "claude"):
         return "claude"
-    if exe == "codex" and "--remote" in args:
+    # Interactive Codex (the droplet wrapper adds --remote); never its server or one-shot commands.
+    if exe == "codex" and not any(a in ("app-server", "exec", "e", "mcp-server", "exec-server", "review") for a in args[1:2]):
         return "codex"
     return None
 
 
 def find_agent(pane_pid: int) -> tuple[str, int] | None:
-    """The first claude/codex process under a pane (breadth first, a few levels)."""
+    """The pane's own process (``exec claude``) or the first claude/codex under it, breadth first."""
+    own = agent_kind(pane_pid)
+    if own:
+        return own, pane_pid
     frontier = [pane_pid]
     for _ in range(4):
         nxt: list[int] = []
@@ -141,8 +147,12 @@ def codex_thread_name(title: str) -> str:
 
 
 def codex_index() -> dict[str, str]:
-    """thread_name -> id of its most recently updated thread."""
-    latest: dict[str, tuple[str, str]] = {}
+    """thread_name -> thread id, for names that belong to exactly one thread.
+
+    A name shared by two threads cannot say which one a pane shows, so it is left out
+    rather than guessed: resuming the wrong conversation is worse than resuming none.
+    """
+    ids: dict[str, set[str]] = {}
     try:
         with CODEX_INDEX.open() as handle:
             for line in handle:
@@ -150,14 +160,12 @@ def codex_index() -> dict[str, str]:
                     row = json.loads(line)
                 except ValueError:
                     continue
-                name, tid, updated = row.get("thread_name"), row.get("id"), row.get("updated_at", "")
-                if not name or not tid or not ID_RE.match(tid):
-                    continue
-                if name not in latest or updated >= latest[name][1]:
-                    latest[name] = (tid, updated)
+                name, tid = row.get("thread_name"), row.get("id")
+                if name and tid and ID_RE.match(tid):
+                    ids.setdefault(name, set()).add(tid)
     except OSError:
         pass
-    return {name: tid for name, (tid, _) in latest.items()}
+    return {name: next(iter(found)) for name, found in ids.items() if len(found) == 1}
 
 
 def panes() -> list[dict]:
@@ -217,6 +225,9 @@ def record_once() -> None:
                 if old.get("state") != "running" or old.get("id") != seen["id"] or old.get("agent") != seen["agent"]:
                     log("agent_recorded", tab=tab, agent=seen["agent"], id=seen["id"])
                 write_json(path, {**seen, "tab": tab, "state": "running", "seen": now})
+            elif old.get("state") == "running" and tab_panes[0]["created"] > float(old.get("seen", 0)) \
+                    and now - tab_panes[0]["created"] < FRESH_SESSION_S + CLAIM_GRACE_S:
+                pass  # A replacement session after a loss: its shell has not claimed the record yet.
             elif old.get("state") == "running":
                 write_json(path, {**old, "state": "exited", "seen": now})
                 log("agent_exited", tab=tab, agent=old.get("agent"))
@@ -274,21 +285,39 @@ def claim() -> int:
     if windows != 1 or pane != 0 or time.time() - created > FRESH_SESSION_S:
         return 1
     path = TABS / f"{tab}.json"
-    with lock(path):
+    # One claim at a time across all tabs, so two tabs that ran the same conversation
+    # cannot both resume it.
+    with lock(TABS / "_claims"), lock(path):
         record = read_json(path)
-        if not record or record.get("state") != "running" or record.get("agent") not in ("claude", "codex"):
+        # "resuming": the server was lost again before the resumed agent was seen; this fresh
+        # session is the only one with this tab's name, so it may claim it again.
+        if not record or record.get("state") not in ("running", "resuming") or record.get("agent") not in ("claude", "codex"):
             return 1
-        if not ID_RE.match(str(record.get("id", ""))) or not os.path.isdir(str(record.get("cwd", ""))):
+        cwd = str(record.get("cwd", ""))
+        if not ID_RE.match(str(record.get("id", ""))) or not os.path.isdir(cwd) or "\0" in cwd:
             log("resume_skipped", tab=tab, reason="invalid_record")
             return 1
-        if already_open(record, tab):
+        if already_open(record, tab) or claimed_elsewhere(record, tab):
             log("resume_skipped", tab=tab, agent=record["agent"], reason="already_open")
             return 1
         write_json(path, {**record, "state": "resuming", "claimed": time.time()})
     log("resume_claimed", tab=tab, agent=record["agent"], id=record["id"])
     name = " ".join(str(record.get("name", "")).split())
-    print(record["agent"], record["cwd"], record["id"], name, sep="\n")
+    # NUL-separated: a folder name may contain any character but NUL.
+    sys.stdout.write("\0".join([record["agent"], cwd, record["id"], name]) + "\0")
     return 0
+
+
+def claimed_elsewhere(record: dict, tab: str) -> bool:
+    now = time.time()
+    for path in TABS.glob("*.json"):
+        if path.stem == tab:
+            continue
+        other = read_json(path) or {}
+        if other.get("id") == record["id"] and other.get("state") == "resuming" \
+                and now - float(other.get("claimed", 0)) < CLAIM_GRACE_S:
+            return True
+    return False
 
 
 def main() -> int:

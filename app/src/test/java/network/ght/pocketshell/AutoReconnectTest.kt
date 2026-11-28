@@ -19,13 +19,16 @@ class AutoReconnectTest {
             "ssh: connect to host agent.ght.network port 22: Connection timed out",
             "kex_exchange_identification: read: Connection reset by peer",
             "",
-        ).forEach { assertEquals(it, Outcome.RETRY, AutoReconnect.classify(255, it)) }
+        ).forEach {
+            assertEquals(it, Outcome.RETRY, AutoReconnect.classify(255, it, connected = true))
+            assertEquals(it, Outcome.RETRY, AutoReconnect.classify(255, it, connected = false))
+        }
     }
 
     @Test fun systemKillsRetryButUserExitsDoNot() {
-        listOf(-9, 137, -15, 143).forEach { assertEquals("exit $it", Outcome.RETRY, AutoReconnect.classify(it, "")) }
+        listOf(-9, 137, -15, 143).forEach { assertEquals("exit $it", Outcome.RETRY, AutoReconnect.classify(it, "", connected = true)) }
         // exit in the remote shell, tmux detach, Ctrl-C at a prompt, an ordinary failing command.
-        listOf(0, 1, 2, 23, 130, -2, 127).forEach { assertEquals("exit $it", Outcome.ENDED, AutoReconnect.classify(it, "")) }
+        listOf(0, 1, 2, 23, 130, -2, 127).forEach { assertEquals("exit $it", Outcome.ENDED, AutoReconnect.classify(it, "", connected = true)) }
     }
 
     @Test fun signInAndHostKeyFailuresAreNotRetried() {
@@ -37,16 +40,25 @@ class AutoReconnectTest {
             "Unable to negotiate with 1.2.3.4 port 22: no matching host key type found.",
             "/root/.ssh/config: line 3: Bad configuration option: foo",
             "Bad owner or permissions on /root/.ssh/config",
-        ).forEach { assertEquals(it, Outcome.SIGN_IN_FAILED, AutoReconnect.classify(255, it)) }
+        ).forEach { assertEquals(it, Outcome.SIGN_IN_FAILED, AutoReconnect.classify(255, it, connected = false)) }
+    }
+
+    @Test fun aSessionThatWasUpAlwaysRetriesWhateverItsScreenShows() {
+        // An agent conversation (or a nested ssh) on the remote screen can show ssh's sign-in errors.
+        val screen = "connor@other: Permission denied (publickey).\nHost key verification failed.\nclient_loop: send disconnect: Broken pipe"
+        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, screen, connected = true))
     }
 
     @Test fun onlyTheLastLinesDecide() {
         // An old sign-in error far up the screen does not stop a later dropped connection from retrying.
         val screen = (listOf("connor@host: Permission denied (publickey).") + (1..12).map { "line $it" } +
             "client_loop: send disconnect: Broken pipe").joinToString("\n")
-        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, screen))
+        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, screen, connected = false))
+        // History restored above a failed attempt is older than the last four lines.
+        val restored = "connor@host: Permission denied (publickey).\nold line\nssh: connect to host h port 22: Network is unreachable\n\n"
+        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, restored + "a\nb\nc", connected = false))
         // A remote command's own "Permission denied" is not ssh's sign-in failure.
-        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, "cat: /root/x: Permission denied\nBroken pipe"))
+        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, "cat: /root/x: Permission denied\nBroken pipe", connected = false))
     }
 
     @Test fun scheduleRetriesQuicklyAfterAnUpConnectionThenEveryThirtySeconds() {

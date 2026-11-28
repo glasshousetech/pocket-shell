@@ -436,17 +436,20 @@ class TermService : Service() {
     private fun afterSessionExit(holder: TermSession, startedAt: Long?) {
         val tabId = holder.tabId
         cancelReconnect(tabId)
-        if (holder.reconnectCommand == null || !WorkspacePrefs.autoReconnect(this)) { forgetReconnect(tabId); return }
+        // A tab restored as a local shell (reconnect was off then) only reconnects when the user asks.
+        if (holder.reconnectCommand == null || !holder.runsReconnectCommand || !WorkspacePrefs.autoReconnect(this)) {
+            forgetReconnect(tabId); return
+        }
         val exit = holder.session.exitStatus
+        val lifetime = startedAt?.let { SystemClock.elapsedRealtime() - it } ?: 0L
         val tail = runCatching { TerminalSnapshot.tail(holder.session, maxChars = 4_000, maxRows = 24) }.getOrDefault("")
-        when (AutoReconnect.classify(exit, tail)) {
+        when (AutoReconnect.classify(exit, tail, connected = lifetime >= reconnectTiming.connectedLifetimeMs)) {
             AutoReconnect.Outcome.ENDED -> forgetReconnect(tabId)
             AutoReconnect.Outcome.SIGN_IN_FAILED -> {
                 reconnectStatus[tabId] = ReconnectStatus(ReconnectStatus.Phase.SIGN_IN_FAILED, reconnectAttempts[tabId] ?: 0, null)
                 DiagnosticLog.record(this, "session", "auto_reconnect_paused", "SignInFailed", tabId, exit)
             }
             AutoReconnect.Outcome.RETRY -> {
-                val lifetime = startedAt?.let { SystemClock.elapsedRealtime() - it } ?: 0L
                 // A connection that had been up starts a new outage; a short-lived process was a
                 // failed attempt (automatic or by hand) and adds to the current one.
                 reconnectAttempts[tabId] = if (lifetime >= reconnectTiming.connectedLifetimeMs) 0 else (reconnectAttempts[tabId] ?: 0) + 1
@@ -516,6 +519,8 @@ class TermService : Service() {
         if (WorkspacePrefs.autoReconnect(this)) {
             sessions.filter { !it.alive.value && it.tabId !in reconnectStatus }.forEach { afterSessionExit(it, null) }
         } else {
+            reconnectHandler.removeCallbacksAndMessages(null) // Includes staggered network-switch restarts.
+            reconnectTasks.clear()
             sessions.forEach { if (reconnectStatus[it.tabId]?.retrying == true) forgetReconnect(it.tabId) }
         }
         refreshNotification()
@@ -568,7 +573,8 @@ class TermService : Service() {
         DiagnosticLog.record(this, "session", "auto_reconnect_network_switched")
         live.forEachIndexed { index, holder ->
             reconnectHandler.postDelayed({
-                if (holder in sessions && holder.alive.value) runCatching { restartSession(holder) }
+                // The user may have turned automatic reconnect off since the switch.
+                if (holder in sessions && holder.alive.value && WorkspacePrefs.autoReconnect(this)) runCatching { restartSession(holder) }
                     .onFailure { DiagnosticLog.record(this, "session", "network_switch_reconnect_failed", it.javaClass.simpleName, holder.tabId) }
             }, index * reconnectTiming.staggerMs)
         }
