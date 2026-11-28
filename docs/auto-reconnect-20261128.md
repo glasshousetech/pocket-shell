@@ -1,0 +1,43 @@
+# Automatic reconnect and agent resume (0.7.3, 2026-11-28)
+
+Connor, 2026-11-28: "I navigated away from the Pocket Shell app for a few minutes and when I came back every one of my sessions had been disconnected… I want each session to automatically attempt to reconnect, periodically, every minute or 30 seconds." And: "when you hit reconnect it only opens back up the SSH session to the server; it does not resume where you left off in an agent conversation."
+
+## What happened that day
+
+gh-cloud-01 is LXC container 310 on agent-01. agent-01 ran out of memory at 16:07 UTC, hung in the global OOM killer and was reset (its `last` shows `crash`, as it did on Nov 22, 24 and 27). gh-cloud-01 restarted at 16:12 UTC with a fresh tmux server, so every `agents-<tab>` session and the Claude/Codex conversations inside them were gone. Reconnecting attached each tab to a new, empty tmux session: a bare shell. Two separate fixes follow, plus the host problem, which needs its own change on agent-01.
+
+## App: tabs reconnect on their own (`AutoReconnect`, `TermService`)
+
+| Event | What the tab does |
+|---|---|
+| ssh exits 255 (lost connection, timeout, server gone) | Reconnects 3 s later if the connection had been up, then every 30 s; no attempt cap |
+| Android kills the process in the background (SIGKILL/SIGTERM: phantom-process killer, low memory) | Same as a lost connection |
+| No usable network at the time | "Waiting for a network"; reconnects when Android reports one (1.5 s settle), 30 s backstop |
+| Default network changes (Wi-Fi ↔ cellular, new VPN tunnel) | Open SSH tabs reconnect at once instead of waiting 90 s for ServerAlive |
+| User returns to the app | Every waiting tab tries at once |
+| Android ended the whole app | SSH tabs come back by reconnecting (same tab identity) instead of as local shells |
+| Clean exit (shell `exit`, tmux detach), tab closed, Restart, Exit | Nothing automatic |
+| Sign-in or host-key failure (`Permission denied (`, `Host key verification failed`, …) | Paused: retrying cannot fix it and repeated failures trip fail2ban |
+
+Each reconnect keeps `GHT_TAB_ID`, so `tmux new-session -A -s agents-<tab>` reattaches the same server session when it still exists. A tab reconnecting in the background starts its process at once (at its last size), not when it is next shown. Tabs reconnecting together are 400 ms apart (sshd MaxStartups). A reconnecting tab holds the CPU wake lock like a live one while a network is available, under the existing "Keep CPU awake" setting.
+
+The ended-tab bar shows the state: `Connection lost · reconnecting in 3s`, `Still disconnected · 2 tries · next in 27s`, `Connection lost · waiting for a network`, `Sign-in failed · not retrying automatically`, `Connection lost · automatic reconnect stopped`, with **Reconnect now** and **Stop**. Below 520 dp it stacks so the countdown is never cut off. The notification adds `· N reconnecting`. Settings › Sessions & privacy › "Reconnect dropped SSH tabs automatically" (on by default) turns it off and cancels pending attempts.
+
+Diagnostics (`DiagnosticLog`, component `session`): `auto_reconnect_scheduled`, `auto_reconnect_attempt`, `auto_reconnect_waiting_network`, `auto_reconnect_paused` (SignInFailed), `auto_reconnect_stopped`, `auto_reconnect_app_opened`, `auto_reconnect_network_returned`, `auto_reconnect_network_switched`, `network_switch_reconnect_failed`, `network_watch_failed`.
+
+## Server: the tab's agent conversation resumes (`scripts/server/`)
+
+Reattaching cannot bring back a process that died with the server. `ght-tab-resume` does:
+
+- `record --loop` (user service `ght-tab-resume.service`, every 5 s) writes `~/.local/state/ght-tab-resume/tabs/<tab>.json`: agent, conversation id, cwd, name. Claude Code ids come from `~/.claude/sessions/<pid>.json`; Codex thread ids from the pane title matched in `~/.codex/session_index.jsonl` (a new Codex thread without a name cannot be identified yet). When the session exists but the agent has exited, the record becomes `exited`. A lost session leaves the record as it was.
+- `claim`, from the `~/.bashrc` snippet, runs only in the first pane of an `agents-<GHT_TAB_ID>` session tmux created in the last 60 s. If the record says the agent was running and the conversation is not open anywhere else, it marks it `resuming` and the shell runs `claude --resume <id>` or `codex resume <id>` in the recorded folder. Exiting the agent leaves a normal shell.
+- Claude Code asks whether to trust the home folder every time it starts there ("Yes lasts for this session only"); the banner says to choose Yes. This prompt is not bypassed.
+- Logs: `~/.local/state/ght-tab-resume/events.log` and the journal (`ght-tab-resume`). No conversation text, prompts or arguments are recorded.
+
+Install on a server: `install -m755 scripts/server/ght-tab-resume ~/.local/bin/`, append `bashrc-snippet.sh` to `~/.bashrc`, install the unit to `~/.config/systemd/user/` and `systemctl --user enable --now ght-tab-resume`. Machine hops (`hop-<machine>-<tab>`) are not covered: the agent runs on the far machine without tmux there.
+
+## Evidence
+
+- JVM: `AutoReconnectTest` (7) — classification, schedule, bar text.
+- Emulator (API 34, 320×640, CI size): `AutoReconnectUiTest` (8) — background tab reconnects with its identity while another is on screen; system-killed tab reconnects; failed tries count and keep the interval; clean exit, sign-in failure and closed tab do not reconnect; the setting cancels and resumes; airplane mode → waiting → reconnect when the network returns; Wi-Fi off → cellular switch restarts SSH tabs but not local shells; the bar's countdown, Stop and Reconnect now.
+- gh-cloud-01, throwaway tabs: a Claude conversation and a Codex thread each recorded, their tmux session killed, the tab reopened with Pocket Shell's exact command → the same conversation id resumed; a second window does not resume; a conversation the user exited is not resumed.

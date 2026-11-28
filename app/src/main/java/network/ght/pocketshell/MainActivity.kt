@@ -225,14 +225,24 @@ private fun SessionEndedBar(holder: TermSession, status: ReconnectStatus?, onRec
     }
     val secondsLeft = next?.let { ((it - now).coerceAtLeast(0L) + 999L) / 1_000L }
     val retrying = status?.retrying == true
-    Row(Modifier.fillMaxWidth().background(RailSurfaceAlt).padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(AutoReconnect.message(status, secondsLeft), color = RailDimText, maxLines = 2,
-            modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
-        if (holder.reconnectCommand != null) TextButton(onClick = onReconnect) {
-            Text(if (retrying) "Reconnect now" else "Reconnect this tab")
+    val message = AutoReconnect.message(status, secondsLeft)
+    BoxWithConstraints(Modifier.fillMaxWidth().background(RailSurfaceAlt).padding(horizontal = 12.dp)) {
+        @Composable fun Buttons() {
+            if (holder.reconnectCommand != null) TextButton(onClick = onReconnect) {
+                Text(if (retrying) "Reconnect now" else "Reconnect this tab")
+            }
+            if (retrying) TextButton(onClick = onStop) { Text("Stop") }
         }
-        if (retrying) TextButton(onClick = onStop) { Text("Stop") }
+        // The countdown is the point of this bar: on a narrow screen it gets its own line
+        // rather than being squeezed beside the buttons and cut off.
+        if (maxWidth < 520.dp) Column(Modifier.fillMaxWidth()) {
+            Text(message, color = RailDimText, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite })
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { Buttons() }
+        } else Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(message, color = RailDimText, modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+            Buttons()
+        }
     }
 }
 

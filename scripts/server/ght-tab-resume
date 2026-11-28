@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Resume a Pocket Shell tab's agent conversation after its tmux session was lost.
+
+Pocket Shell attaches each tab to tmux session ``agents-<GHT_TAB_ID>``. A dropped
+connection reattaches that session, so a running agent is simply still there. A
+server restart (gh-cloud-01 is a container on agent-01) ends tmux and every agent
+in it; the tab then reconnects into a brand-new, empty session.
+
+``record`` (run by ght-tab-resume.service) notes, every few seconds, which agent
+conversation each tab's session is running: Claude Code session id from
+~/.claude/sessions/<pid>.json, Codex thread id from the pane title and
+~/.codex/session_index.jsonl. ``claim`` (run from ~/.bashrc in the first pane of
+a freshly created ``agents-<tab>`` session) hands the shell that conversation to
+resume, once, if the agent was still running when the session was lost. A
+conversation the user had exited, or one already open elsewhere, is left alone.
+
+Logs: ~/.local/state/ght-tab-resume/events.log and the journal (tag ght-tab-resume).
+Never records conversation text, prompts or command arguments.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "2026.11.28"
+HOME = Path.home()
+STATE = HOME / ".local/state/ght-tab-resume"
+TABS = STATE / "tabs"
+EVENTS = STATE / "events.log"
+CLAUDE_SESSIONS = HOME / ".claude/sessions"
+CODEX_INDEX = HOME / ".codex/session_index.jsonl"
+TAB_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+ID_RE = re.compile(r"^[A-Za-z0-9-]{8,80}$")
+SESSION_PREFIX = "agents-"
+RECORD_INTERVAL_S = 5
+# A claim only applies to a session tmux created moments ago: a new window the
+# user opens later in a live session must never start a resume.
+FRESH_SESSION_S = 60
+# A claimed record is left alone while the resumed agent starts up.
+CLAIM_GRACE_S = 120
+# Records of tabs not seen for this long belong to closed tabs.
+PRUNE_AFTER_S = 45 * 24 * 3600
+SPINNER = re.compile(r"^[^0-9A-Za-z\"'(\[]+")
+
+
+def log(event: str, **fields: object) -> None:
+    line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "v": VERSION, "event": event, **fields})
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        if EVENTS.exists() and EVENTS.stat().st_size > 2_000_000:
+            EVENTS.replace(EVENTS.with_suffix(".log.1"))
+        with EVENTS.open("a") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+    subprocess.run(["logger", "-t", "ght-tab-resume", "--", line], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def tmux(*args: str) -> str:
+    result = subprocess.run(["tmux", *args], capture_output=True, text=True, check=False)
+    return result.stdout if result.returncode == 0 else ""
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, sort_keys=True))
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def children(pid: int) -> list[int]:
+    try:
+        text = Path(f"/proc/{pid}/task/{pid}/children").read_text()
+    except OSError:
+        return []
+    return [int(x) for x in text.split()]
+
+
+def argv(pid: int) -> list[str]:
+    try:
+        return [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0") if a]
+    except OSError:
+        return []
+
+
+def agent_kind(pid: int) -> str | None:
+    args = argv(pid)
+    if not args:
+        return None
+    exe = os.path.basename(args[0])
+    if exe == "claude" or (exe == "node" and len(args) > 1 and os.path.basename(args[1]) == "claude"):
+        return "claude"
+    if exe == "codex" and "--remote" in args:
+        return "codex"
+    return None
+
+
+def find_agent(pane_pid: int) -> tuple[str, int] | None:
+    """The first claude/codex process under a pane (breadth first, a few levels)."""
+    frontier = [pane_pid]
+    for _ in range(4):
+        nxt: list[int] = []
+        for pid in frontier:
+            for child in children(pid):
+                kind = agent_kind(child)
+                if kind:
+                    return kind, child
+                nxt.append(child)
+        frontier = nxt
+    return None
+
+
+def claude_session(pid: int) -> tuple[str, str] | None:
+    data = read_json(CLAUDE_SESSIONS / f"{pid}.json")
+    if not data:
+        return None
+    sid, cwd = str(data.get("sessionId", "")), str(data.get("cwd", ""))
+    return (sid, cwd) if ID_RE.match(sid) and cwd.startswith("/") else None
+
+
+def codex_thread_name(title: str) -> str:
+    name = SPINNER.sub("", title).strip()
+    if " | " in name:
+        name = name.rsplit(" | ", 1)[0].strip()
+    return name
+
+
+def codex_index() -> dict[str, str]:
+    """thread_name -> id of its most recently updated thread."""
+    latest: dict[str, tuple[str, str]] = {}
+    try:
+        with CODEX_INDEX.open() as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                name, tid, updated = row.get("thread_name"), row.get("id"), row.get("updated_at", "")
+                if not name or not tid or not ID_RE.match(tid):
+                    continue
+                if name not in latest or updated >= latest[name][1]:
+                    latest[name] = (tid, updated)
+    except OSError:
+        pass
+    return {name: tid for name, (tid, _) in latest.items()}
+
+
+def panes() -> list[dict]:
+    fmt = "#{session_name}\t#{session_created}\t#{session_windows}\t#{window_index}\t#{pane_index}\t#{pane_pid}\t#{pane_title}"
+    rows = []
+    for line in tmux("list-panes", "-a", "-F", fmt).splitlines():
+        parts = line.split("\t")
+        if len(parts) != 7:
+            continue
+        session, created, windows, window, pane, pid, title = parts
+        if not session.startswith(SESSION_PREFIX) or not TAB_RE.match(session[len(SESSION_PREFIX):]):
+            continue
+        rows.append({"session": session, "tab": session[len(SESSION_PREFIX):], "created": int(created or 0),
+                     "windows": int(windows or 0), "window": int(window or 0), "pane": int(pane or 0),
+                     "pid": int(pid or 0), "title": title})
+    return rows
+
+
+def observe(pane: dict, index: dict) -> dict | None:
+    found = find_agent(pane["pid"])
+    if not found:
+        return None
+    kind, pid = found
+    if kind == "claude":
+        session = claude_session(pid)
+        if not session:
+            return None
+        sid, cwd = session
+        return {"agent": "claude", "id": sid, "cwd": cwd, "name": codex_thread_name(pane["title"])[:120]}
+    name = codex_thread_name(pane["title"])
+    if "names" not in index:
+        index["names"] = codex_index()
+    tid = index["names"].get(name)
+    if not tid:
+        return None  # A new, unnamed Codex thread cannot be identified yet.
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+    return {"agent": "codex", "id": tid, "cwd": cwd, "name": name[:120]}
+
+
+def record_once() -> None:
+    now = time.time()
+    rows = panes()
+    index: dict = {}  # Codex's name index, read once and only if a Codex pane is seen.
+    by_tab: dict[str, list[dict]] = {}
+    for row in rows:
+        by_tab.setdefault(row["tab"], []).append(row)
+    for tab, tab_panes in by_tab.items():
+        tab_panes.sort(key=lambda r: (r["window"], r["pane"]))
+        seen = next((o for o in (observe(p, index) for p in tab_panes) if o), None)
+        path = TABS / f"{tab}.json"
+        with lock(path):
+            old = read_json(path) or {}
+            if seen:
+                if old.get("state") != "running" or old.get("id") != seen["id"] or old.get("agent") != seen["agent"]:
+                    log("agent_recorded", tab=tab, agent=seen["agent"], id=seen["id"])
+                write_json(path, {**seen, "tab": tab, "state": "running", "seen": now})
+            elif old.get("state") == "running":
+                write_json(path, {**old, "state": "exited", "seen": now})
+                log("agent_exited", tab=tab, agent=old.get("agent"))
+            elif old.get("state") == "resuming" and now - float(old.get("claimed", 0)) > CLAIM_GRACE_S:
+                write_json(path, {**old, "state": "exited", "seen": now})
+                log("resume_not_running", tab=tab, agent=old.get("agent"))
+            elif old:
+                write_json(path, {**old, "seen": now})
+    for path in TABS.glob("*.json") if TABS.exists() else []:
+        data = read_json(path) or {}
+        if now - float(data.get("seen", 0)) > PRUNE_AFTER_S and path.stem not in by_tab:
+            path.unlink(missing_ok=True)
+
+
+class lock:
+    def __init__(self, path: Path):
+        self.path = path.with_name(path.name + ".lock")
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = self.path.open("a")
+        fcntl.flock(self.handle, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.handle.close()
+
+
+def already_open(record: dict, tab: str) -> bool:
+    if record["agent"] == "claude":
+        for path in CLAUDE_SESSIONS.glob("*.json"):
+            data = read_json(path) or {}
+            if data.get("sessionId") == record["id"]:
+                # Files outlive a restart and their pids get reused: the process must be Claude.
+                try:
+                    if agent_kind(int(data.get("pid", path.stem))) == "claude":
+                        return True
+                except ValueError:
+                    continue
+        return False
+    name = record.get("name")
+    return bool(name) and any(r["tab"] != tab and codex_thread_name(r["title"]) == name for r in panes())
+
+
+def claim() -> int:
+    """Print agent, cwd, id and name for the shell to resume; exit 1 when there is nothing to do."""
+    tab = os.environ.get("GHT_TAB_ID", "")
+    if not TAB_RE.match(tab) or not os.environ.get("TMUX"):
+        return 1
+    info = tmux("display-message", "-p", "#{session_name}\t#{session_created}\t#{session_windows}\t#{window_index}\t#{pane_index}").strip().split("\t")
+    if len(info) != 5 or info[0] != SESSION_PREFIX + tab:
+        return 1
+    created, windows, window, pane = (int(x or 0) for x in info[1:])
+    if windows != 1 or pane != 0 or time.time() - created > FRESH_SESSION_S:
+        return 1
+    path = TABS / f"{tab}.json"
+    with lock(path):
+        record = read_json(path)
+        if not record or record.get("state") != "running" or record.get("agent") not in ("claude", "codex"):
+            return 1
+        if not ID_RE.match(str(record.get("id", ""))) or not os.path.isdir(str(record.get("cwd", ""))):
+            log("resume_skipped", tab=tab, reason="invalid_record")
+            return 1
+        if already_open(record, tab):
+            log("resume_skipped", tab=tab, agent=record["agent"], reason="already_open")
+            return 1
+        write_json(path, {**record, "state": "resuming", "claimed": time.time()})
+    log("resume_claimed", tab=tab, agent=record["agent"], id=record["id"])
+    name = " ".join(str(record.get("name", "")).split())
+    print(record["agent"], record["cwd"], record["id"], name, sep="\n")
+    return 0
+
+
+def main() -> int:
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command == "claim":
+        try:
+            return claim()
+        except Exception as error:  # A shell must always start, whatever happens here.
+            log("claim_failed", error=type(error).__name__)
+            return 1
+    if command == "record":
+        loop = "--loop" in sys.argv
+        log("recorder_started", loop=loop)
+        while True:
+            try:
+                record_once()
+            except Exception as error:
+                log("record_failed", error=type(error).__name__)
+            if not loop:
+                return 0
+            time.sleep(RECORD_INTERVAL_S)
+    if command == "status":
+        for path in sorted(TABS.glob("*.json")) if TABS.exists() else []:
+            data = read_json(path) or {}
+            print(path.stem, data.get("state"), data.get("agent"), data.get("id"), data.get("name", ""), sep="\t")
+        return 0
+    print("usage: ght-tab-resume record [--loop] | claim | status", file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main())
