@@ -150,6 +150,34 @@ class AutoReconnectUiTest {
         }
     }
 
+    @Test fun aLongOutageSlowsDownAndARestartedLiveTabCountsAfresh() {
+        inst.runOnMainSync {
+            service.reconnectTiming = AutoReconnect.Timing(firstRetryMs = 100, retryIntervalMs = 300, connectedLifetimeMs = 60_000,
+                slowRetryIntervalMs = 4_000, slowAfterAttempts = 2)
+        }
+        var tab = sshLikeTab("Long outage")
+        val tabId = tab.tabId
+        fun waitForTries(tries: Int) = waitUntil("scheduled retry after $tries failed tries", 5_000) {
+            service.reconnectStatus[tabId]?.let { it.attempts == tries && it.phase == ReconnectStatus.Phase.SCHEDULED } == true
+        }
+        fun nextWait() = main { checkNotNull(service.reconnectStatus[tabId]?.nextAttemptAt) - SystemClock.elapsedRealtime() }
+
+        write(tab, "exit 255\n")
+        waitForTries(1)
+        assertTrue("First tries use the normal interval", nextWait() in 1..300)
+        tab = waitForReconnect(tab, 5_000)
+        write(tab, "exit 255\n")
+        waitForTries(2)
+        assertTrue("After slowAfterAttempts tries the slow interval applies", nextWait() in 301..4_000)
+
+        // Restarting a live tab (by hand, or after a network switch) starts a new count.
+        tab = waitForReconnect(tab, 8_000)
+        val restarted = checkNotNull(main { service.restartSession(tab) })
+        write(restarted, "exit 255\n")
+        waitForTries(1)
+        assertTrue("A fresh outage is back on the normal interval", nextWait() in 1..300)
+    }
+
     @Test fun cleanExitsSignInFailuresAndClosedTabsDoNotReconnect() {
         inst.runOnMainSync { service.reconnectTiming = AutoReconnect.Timing(firstRetryMs = 200, retryIntervalMs = 200, connectedLifetimeMs = 60_000) }
         val clean = sshLikeTab("Clean")

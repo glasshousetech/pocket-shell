@@ -27,6 +27,12 @@ object AutoReconnect {
     const val FIRST_RETRY_MS = 3_000L
     /** Cadence after a failed attempt (Connor, 2026-11-28: "every minute or 30 seconds"). */
     const val RETRY_INTERVAL_MS = 30_000L
+    /**
+     * Cadence once an outage has lasted [SLOW_AFTER_ATTEMPTS] failed tries (about five minutes):
+     * still within "every minute", but half the wake-ups for a server that stays down for hours.
+     */
+    const val SLOW_RETRY_INTERVAL_MS = 60_000L
+    const val SLOW_AFTER_ATTEMPTS = 10
     /** Longer than ssh's ConnectTimeout (15 s): a process that lived this long had connected. */
     const val CONNECTED_LIFETIME_MS = 20_000L
     /** Settle time after Android reports a network, so DNS and routes are ready. */
@@ -41,6 +47,12 @@ object AutoReconnect {
      * number, and a shell or proot reports a killed child as 128 + signal. SIGKILL and SIGTERM only.
      */
     private val killedBySystem = setOf(-9, 128 + 9, -15, 128 + 15)
+
+    /**
+     * Part of the line a restored tab prints between its saved history and the new process's
+     * output. [TermService] writes it; [ownOutput] cuts there.
+     */
+    const val RESTORED_HISTORY_MARKER = "session restored (best-effort history"
 
     enum class Outcome { RETRY, SIGN_IN_FAILED, ENDED }
 
@@ -65,9 +77,21 @@ object AutoReconnect {
         if (exitStatus in killedBySystem) return Outcome.RETRY
         if (exitStatus != SSH_FAILURE_EXIT) return Outcome.ENDED
         if (connected) return Outcome.RETRY
-        val lastLines = screenTail.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(4)
+        val lastLines = ownOutput(screenTail).lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(4)
         val signInFailed = lastLines.any { line -> notRetryable.any { line.contains(it, ignoreCase = true) } }
         return if (signInFailed) Outcome.SIGN_IN_FAILED else Outcome.RETRY
+    }
+
+    /**
+     * What this process printed: on a tab restored after Android ended the app, the saved history
+     * above the restore marker is someone else's text (an agent conversation can show "Permission
+     * denied (publickey)") and must not pause a tab whose first attempt only found no network.
+     */
+    fun ownOutput(screenTail: String): String {
+        val marker = screenTail.lastIndexOf(RESTORED_HISTORY_MARKER)
+        if (marker < 0) return screenTail
+        val lineEnd = screenTail.indexOf('\n', marker)
+        return if (lineEnd < 0) "" else screenTail.substring(lineEnd + 1)
     }
 
     /** The schedule. Tests shorten it; the app always uses [Timing.DEFAULT]. */
@@ -77,10 +101,19 @@ object AutoReconnect {
         val connectedLifetimeMs: Long = CONNECTED_LIFETIME_MS,
         val networkSettleMs: Long = NETWORK_SETTLE_MS,
         val staggerMs: Long = STAGGER_MS,
+        val slowRetryIntervalMs: Long = SLOW_RETRY_INTERVAL_MS,
+        val slowAfterAttempts: Int = SLOW_AFTER_ATTEMPTS,
     ) {
-        /** A connection that was up retries quickly; a failed attempt waits the full interval. */
-        fun delayAfterDrop(processLifetimeMs: Long): Long =
-            if (processLifetimeMs >= connectedLifetimeMs) firstRetryMs else retryIntervalMs
+        /**
+         * A connection that was up retries quickly; a failed attempt waits the full interval, and
+         * once [failedAttempts] reaches [slowAfterAttempts] the slower one.
+         */
+        fun delayAfterDrop(processLifetimeMs: Long, failedAttempts: Int = 0): Long =
+            if (processLifetimeMs >= connectedLifetimeMs) firstRetryMs else retryDelay(failedAttempts)
+
+        /** Wait before the next try after [failedAttempts] failed tries in this outage. */
+        fun retryDelay(failedAttempts: Int): Long =
+            if (failedAttempts >= slowAfterAttempts) maxOf(retryIntervalMs, slowRetryIntervalMs) else retryIntervalMs
 
         companion object { val DEFAULT = Timing() }
     }

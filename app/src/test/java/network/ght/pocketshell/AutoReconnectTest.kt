@@ -61,6 +61,31 @@ class AutoReconnectTest {
         assertEquals(Outcome.RETRY, AutoReconnect.classify(255, "cat: /root/x: Permission denied\nBroken pipe", connected = false))
     }
 
+    @Test fun restoredHistoryDoesNotPauseARestoredTab() {
+        // After Android ended the app, a restored tab shows its saved history, the restore marker
+        // and a notice above the new ssh's output. An agent conversation's last saved line can read
+        // like ssh's sign-in failure; only what the new process printed decides. When ssh exits 255
+        // without a message, that saved line is within the last four and used to pause the tab.
+        val restored = "Claude: the deploy key was rejected: git@github.com: Permission denied (publickey).\n" +
+            "── ${AutoReconnect.RESTORED_HISTORY_MARKER} — not a live process) ──\n\n" +
+            "Reconnecting this SSH tab; output above is historical.\n"
+        val silent = "\n[Process completed (code 255) - press Enter]"
+        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, restored + silent, connected = false))
+        val noNetwork = "ssh: connect to host agent.ght.network port 22: Network is unreachable\n\n[Process completed (code 255) - press Enter]"
+        assertEquals(Outcome.RETRY, AutoReconnect.classify(255, restored + noNetwork, connected = false))
+        // A real sign-in failure from the new process still pauses the restored tab.
+        val rejected = "connor@agent.ght.network: Permission denied (publickey).\n\n[Process completed (code 255) - press Enter]"
+        assertEquals(Outcome.SIGN_IN_FAILED, AutoReconnect.classify(255, restored + rejected, connected = false))
+    }
+
+    @Test fun ownOutputKeepsOnlyTextAfterTheLastRestoreMarker() {
+        val marker = "── ${AutoReconnect.RESTORED_HISTORY_MARKER} — not a live process) ──"
+        assertEquals("no marker\nhere", AutoReconnect.ownOutput("no marker\nhere"))
+        assertEquals("new\n", AutoReconnect.ownOutput("old\n$marker\nnew\n"))
+        assertEquals("newest", AutoReconnect.ownOutput("a\n$marker\nb\n$marker\nnewest"))
+        assertEquals("", AutoReconnect.ownOutput("old\n$marker"))
+    }
+
     @Test fun scheduleRetriesQuicklyAfterAnUpConnectionThenEveryThirtySeconds() {
         val timing = AutoReconnect.Timing.DEFAULT
         assertEquals(3_000L, timing.delayAfterDrop(10 * 60_000L))
@@ -68,6 +93,17 @@ class AutoReconnectTest {
         assertEquals(30_000L, timing.delayAfterDrop(19_999L))
         assertEquals(30_000L, timing.delayAfterDrop(0L))
         assertTrue("ConnectTimeout (15 s) is shorter than the connected threshold", timing.connectedLifetimeMs > 15_000L)
+    }
+
+    @Test fun aLongOutageSlowsToOnceAMinute() {
+        val timing = AutoReconnect.Timing.DEFAULT
+        (0..9).forEach { assertEquals("after $it tries", 30_000L, timing.delayAfterDrop(0L, failedAttempts = it)) }
+        listOf(10, 11, 500).forEach { assertEquals("after $it tries", 60_000L, timing.delayAfterDrop(0L, failedAttempts = it)) }
+        // A drop from a working connection always starts quickly, however long the last outage was.
+        assertEquals(3_000L, timing.delayAfterDrop(10 * 60_000L, failedAttempts = 50))
+        assertEquals(60_000L, timing.retryDelay(10))
+        // A test schedule with a long base interval is never shortened by the slow cadence.
+        assertEquals(90_000L, AutoReconnect.Timing(retryIntervalMs = 90_000L).retryDelay(20))
     }
 
     @Test fun barTextSaysWhatIsHappening() {
