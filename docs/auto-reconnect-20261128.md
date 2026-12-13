@@ -70,3 +70,9 @@ Three gaps found in a review of 0.7.3's reconnect code, fixed together:
 - **Restored history could pause a restored tab as a sign-in failure.** On a tab restored after Android ended the app, the saved history sits above the `session restored (best-effort history …)` marker. If the first attempt's ssh exited 255 without printing anything, the last saved line was within the last four lines that classification reads, so an agent conversation showing `Permission denied (publickey)` paused the tab. Classification now reads only the text below the last restore marker (`AutoReconnect.ownOutput`).
 
 Evidence: `AutoReconnectTest` 11 tests (3 new) pass on the JVM; the restored-history test fails against the old classification. `AutoReconnectUiTest.aLongOutageSlowsDownAndARestartedLiveTabCountsAfresh` is new and runs in CI's emulator suite.
+
+## Deployment of 0.7.4 (2026-12-13)
+
+- PR #24 merged as `188842f`; version bump `44d7a98` (versionCode 38), tag `v0.7.4`; signed release run 49060826614 passed, including the signed upgrade from the live 0.7.3 APK.
+- APK sha256 `de732b3fdcd6a45a4279ea109fa6a14f23fa1551b6a6528487a46cf9cc86509a`, signer `CE:EE:0B:98…DC:14:20`. Live at `https://dl.ght.network/apps/pocketshell/0.7.4-de732b3fdcd6/pocketshell-0.7.4.apk` (exact-path exception in gh-cloud-01 `/etc/caddy/Caddyfile`, pre-change copy `Caddyfile.before-pocketshell-0.7.4-*`), `pocketshell-latest.json`, `/pocketshell.apk` and the GitHub release (Latest) updated; `scripts/verify-deploy.sh v0.7.4` reports the live download matches the release.
+- Not run: the extended real-SSH pass on the agent-prod emulator that 0.7.3 had. The three fixes are covered by `AutoReconnectTest` and `AutoReconnectUiTest` in CI.
