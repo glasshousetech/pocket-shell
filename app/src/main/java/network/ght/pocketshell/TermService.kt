@@ -454,7 +454,7 @@ class TermService : Service() {
                 // failed attempt (automatic or by hand) and adds to the current one.
                 reconnectAttempts[tabId] = if (lifetime >= reconnectTiming.connectedLifetimeMs) 0 else (reconnectAttempts[tabId] ?: 0) + 1
                 if (AutoReconnect.networkAvailable(this)) {
-                    scheduleReconnect(tabId, reconnectTiming.delayAfterDrop(lifetime))
+                    scheduleReconnect(tabId, reconnectTiming.delayAfterDrop(lifetime, reconnectAttempts[tabId] ?: 0))
                     DiagnosticLog.record(this, "session", "auto_reconnect_scheduled", tabId = tabId, exitCode = exit)
                 } else {
                     // Offline: say so, and let the network callback start the attempt the moment a
@@ -491,7 +491,7 @@ class TermService : Service() {
         DiagnosticLog.record(this, "session", "auto_reconnect_attempt", tabId = tabId)
         runCatching { reconnectSession(holder) }.onFailure {
             // reconnectSession kept the ended tab and logged why; keep trying on the normal cadence.
-            scheduleReconnect(tabId, reconnectTiming.retryIntervalMs)
+            scheduleReconnect(tabId, reconnectTiming.retryDelay(reconnectAttempts[tabId] ?: 0))
             refreshNotification()
         }
     }
@@ -631,6 +631,9 @@ class TermService : Service() {
 
     fun restartSession(holder: TermSession): TermSession? {
         if (holder !in sessions) return null
+        // A live tab being restarted (by the user, or after a network switch) is not part of an
+        // earlier outage: its next failure counts from one, not from that outage's last count.
+        if (holder.alive.value) reconnectAttempts.remove(holder.tabId)
         holder.session.finishIfRunning()
         holder.alive.value = false
         return reconnectSession(holder)
@@ -759,7 +762,7 @@ class TermService : Service() {
         // but it joins rows with bare '\n'; the emulator needs '\r\n' to actually
         // return to column 0, or replayed lines drift diagonally across the screen.
         val normalized = transcript.removeSuffix("\n").replace("\r\n", "\n").replace("\n", "\r\n")
-        val marker = "[2m── session restored (best-effort history — not a live process) ──[0m\r\n\r\n"
+        val marker = "[2m── ${AutoReconnect.RESTORED_HISTORY_MARKER} — not a live process) ──[0m\r\n\r\n"
         val text = "$normalized\r\n$marker" + (notice?.let { it + "\r\n" } ?: "")
         val bytes = text.toByteArray(Charsets.UTF_8)
         runCatching { session.emulator?.append(bytes, bytes.size) }

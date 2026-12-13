@@ -10,7 +10,7 @@ gh-cloud-01 is LXC container 310 on agent-01. agent-01 ran out of memory at 16:0
 
 | Event | What the tab does |
 |---|---|
-| ssh exits 255 (lost connection, timeout, server gone) | Reconnects 3 s later if the connection had been up, then every 30 s; no attempt cap |
+| ssh exits 255 (lost connection, timeout, server gone) | Reconnects 3 s later if the connection had been up, then every 30 s, and every 60 s once 10 tries have failed (about 5 min); no attempt cap |
 | Android kills the process in the background (SIGKILL/SIGTERM: phantom-process killer, low memory) | Same as a lost connection |
 | No usable network at the time | "Waiting for a network"; reconnects when Android reports one (1.5 s settle), 30 s backstop |
 | Default network changes (Wi-Fi ↔ cellular, new VPN tunnel) | Open SSH tabs reconnect at once instead of waiting 90 s for ServerAlive |
@@ -60,3 +60,13 @@ Install on a server: `install -m755 scripts/server/ght-tab-resume ~/.local/bin/`
 | ci.yml class list | Passed (the two SFTP-fixture classes need `scripts/test-sftp-server.py` running, as in CI) |
 
 On OpenSSH 10.2, killing the listener's direct children only kills the `sshd-session [priv]` monitor; the user process keeps the socket. Dropping a connection needs both levels: `kill -9 $(pgrep -P $P) $(pgrep -P $(pgrep -P $P))` with `P` = the test sshd's pid.
+
+## Follow-up review (2026-12-11)
+
+Three gaps found in a review of 0.7.3's reconnect code, fixed together:
+
+- **Long outages kept the phone awake every 30 s forever.** A scheduled retry holds the CPU wake lock, so a server down overnight meant a wake-up every 30 s all night. After 10 failed tries in one outage the interval is now 60 s (`AutoReconnect.SLOW_RETRY_INTERVAL_MS`, `SLOW_AFTER_ATTEMPTS`), still within "every minute or 30 seconds". A drop from a working connection still retries after 3 s.
+- **A restarted live tab inherited the last outage's try count.** The count is kept after a successful reconnect and only reset by the next drop of a working connection. Restarting a live tab (Restart, or the automatic restart after a network switch) whose new process then failed showed "Still disconnected · 6 tries" for its first failure. `restartSession` now clears the count when the tab was live.
+- **Restored history could pause a restored tab as a sign-in failure.** On a tab restored after Android ended the app, the saved history sits above the `session restored (best-effort history …)` marker. If the first attempt's ssh exited 255 without printing anything, the last saved line was within the last four lines that classification reads, so an agent conversation showing `Permission denied (publickey)` paused the tab. Classification now reads only the text below the last restore marker (`AutoReconnect.ownOutput`).
+
+Evidence: `AutoReconnectTest` 11 tests (3 new) pass on the JVM; the restored-history test fails against the old classification. `AutoReconnectUiTest.aLongOutageSlowsDownAndARestartedLiveTabCountsAfresh` is new and runs in CI's emulator suite.
